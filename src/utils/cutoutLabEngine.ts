@@ -1,7 +1,7 @@
 export const LAB_TILE_SIZE = 256;
 export const MAX_LAB_HISTORY = 120;
 
-export type LabToolId = 'erase' | 'restore' | 'wand' | 'color-range' | 'lasso';
+export type LabToolId = 'erase' | 'restore' | 'wand' | 'color-range' | 'lasso' | 'pan';
 
 export interface EdgeRefinementParams {
   readonly featherPx: number;
@@ -451,6 +451,25 @@ export function applyMagicWandToTiledMask(params: {
       const dist = Math.sqrt(dr * dr + dg * dg + db * db);
       if (dist <= maxDist) {
         queue[tail++] = nIdx;
+      } else if (dist <= maxDist * 1.25) {
+        // Soft 1px edge ramp on frontier pixels prevents jagged pixel stairs
+        const tx = Math.floor(nx / layer.tileSize);
+        const ty = Math.floor(ny / layer.tileSize);
+        const tileIndex = ty * layer.tilesX + tx;
+        const x0 = tx * layer.tileSize;
+        const tw = Math.min(layer.tileSize, layer.width - x0);
+        const tile = layer.tiles[tileIndex];
+        const off = (ny - ty * layer.tileSize) * tw + (nx - x0);
+        const ratio = Math.max(0, Math.min(1, (dist - maxDist) / Math.max(1, maxDist * 0.25)));
+        const blended = mode === 'erase'
+          ? Math.min(tile[off], Math.round(255 * ratio))
+          : Math.max(tile[off], Math.round(255 * (1 - ratio)));
+        if (blended !== tile[off]) {
+          if (!snapshots.has(tileIndex)) {
+            snapshots.set(tileIndex, new Uint8Array(tile));
+          }
+          tile[off] = blended;
+        }
       }
     }
   }
@@ -656,41 +675,61 @@ export function applyEdgeRefinementToRgba(params: {
     workingAlpha = vert;
   }
 
-  // 2. Separable 2-pass feather blur
+  // 2. O(N) sliding-window separable 2-pass feather blur
   const featherRadius = Math.round(Math.max(0, Math.min(14, refinement.featherPx)));
   if (featherRadius > 0) {
+    const horiz = new Float32Array(n);
+    const next = new Float32Array(n);
     for (let pass = 0; pass < 2; pass += 1) {
-      const horiz = new Float32Array(n);
       for (let y = 0; y < height; y += 1) {
         const rowOff = y * width;
-        for (let x = 0; x < width; x += 1) {
-          let sum = 0;
-          let count = 0;
-          const x0 = Math.max(0, x - featherRadius);
-          const x1 = Math.min(width - 1, x + featherRadius);
-          for (let kx = x0; kx <= x1; kx += 1) {
-            sum += workingAlpha[rowOff + kx];
+        let sum = 0;
+        let count = 0;
+        const initEnd = Math.min(width - 1, featherRadius);
+        for (let x = 0; x <= initEnd; x += 1) {
+          sum += workingAlpha[rowOff + x];
+          count += 1;
+        }
+        horiz[rowOff] = sum / count;
+        for (let x = 1; x < width; x += 1) {
+          const addX = x + featherRadius;
+          if (addX < width) {
+            sum += workingAlpha[rowOff + addX];
             count += 1;
+          }
+          const remX = x - featherRadius - 1;
+          if (remX >= 0) {
+            sum -= workingAlpha[rowOff + remX];
+            count -= 1;
           }
           horiz[rowOff + x] = sum / count;
         }
       }
-      const next = new Float32Array(n);
-      for (let y = 0; y < height; y += 1) {
-        const y0 = Math.max(0, y - featherRadius);
-        const y1 = Math.min(height - 1, y + featherRadius);
-        const rowOff = y * width;
-        for (let x = 0; x < width; x += 1) {
-          let sum = 0;
-          let count = 0;
-          for (let ky = y0; ky <= y1; ky += 1) {
-            sum += horiz[ky * width + x];
+
+      for (let x = 0; x < width; x += 1) {
+        let sum = 0;
+        let count = 0;
+        const initEnd = Math.min(height - 1, featherRadius);
+        for (let y = 0; y <= initEnd; y += 1) {
+          sum += horiz[y * width + x];
+          count += 1;
+        }
+        next[x] = sum / count;
+        for (let y = 1; y < height; y += 1) {
+          const addY = y + featherRadius;
+          if (addY < height) {
+            sum += horiz[addY * width + x];
             count += 1;
           }
-          next[rowOff + x] = sum / count;
+          const remY = y - featherRadius - 1;
+          if (remY >= 0) {
+            sum -= horiz[remY * width + x];
+            count -= 1;
+          }
+          next[y * width + x] = sum / count;
         }
       }
-      workingAlpha = next;
+      workingAlpha = new Float32Array(next);
     }
   }
 

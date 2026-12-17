@@ -30,6 +30,12 @@ export interface UiCopy {
   readonly dockPeek: string;
   readonly dockHalf: string;
   readonly dockFull: string;
+  readonly solidBgQuickAction: string;
+  readonly manualEditAction: string;
+  readonly panToolLabel: string;
+  readonly stickerBorderTitle: string;
+  readonly borderNone: string;
+  readonly quickEditSticker: string;
 }
 
 const UI_COPY: Record<SupportedLocale, UiCopy> = {
@@ -48,7 +54,7 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     railBackup: 'النسخ',
     railSettings: 'الإعدادات',
     inspectorSize: 'المقاس',
-    inspectorStyle: 'الشكل',
+    inspectorStyle: 'الحواف',
     inspectorArrange: 'الترتيب',
     inspectorExport: 'التصدير',
     undoAction: 'تراجع',
@@ -63,6 +69,12 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     dockPeek: 'مصغّر',
     dockHalf: 'نصف',
     dockFull: 'كامل',
+    solidBgQuickAction: 'إزالة فورية',
+    manualEditAction: 'تعديل يدوي',
+    panToolLabel: 'تحريك',
+    stickerBorderTitle: 'حافة الستيكر البيضاء',
+    borderNone: 'بدون',
+    quickEditSticker: 'ضبط الحواف والمقاس',
   },
   en: {
     themeLabel: 'Appearance',
@@ -79,7 +91,7 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     railBackup: 'Backup',
     railSettings: 'Settings',
     inspectorSize: 'Size',
-    inspectorStyle: 'Style',
+    inspectorStyle: 'Edges',
     inspectorArrange: 'Arrange',
     inspectorExport: 'Export',
     undoAction: 'Undo',
@@ -94,6 +106,12 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     dockPeek: 'Peek',
     dockHalf: 'Half',
     dockFull: 'Full',
+    solidBgQuickAction: 'Fast Solid',
+    manualEditAction: 'Manual Edit',
+    panToolLabel: 'Pan',
+    stickerBorderTitle: 'Sticker White Border',
+    borderNone: 'None',
+    quickEditSticker: 'Border & Size',
   },
   fr: {
     themeLabel: 'Apparence',
@@ -110,7 +128,7 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     railBackup: 'Sauvegarde',
     railSettings: 'Réglages',
     inspectorSize: 'Taille',
-    inspectorStyle: 'Style',
+    inspectorStyle: 'Bords',
     inspectorArrange: 'Disposer',
     inspectorExport: 'Exporter',
     undoAction: 'Annuler',
@@ -125,6 +143,12 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     dockPeek: 'Aperçu',
     dockHalf: 'Moitié',
     dockFull: 'Plein',
+    solidBgQuickAction: 'Fond uni',
+    manualEditAction: 'Retouche',
+    panToolLabel: 'Déplacer',
+    stickerBorderTitle: 'Bordure blanche',
+    borderNone: 'Sans',
+    quickEditSticker: 'Bordure & Taille',
   },
 };
 

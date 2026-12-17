@@ -7,7 +7,10 @@ import {
   TRANSFORMERS_WASM_PATHS,
   aggregateFileDownloadProgress,
   applyAlphaMaskToRgba,
+  detectHasTransparency,
   extractAlphaFromModelData,
+  polishStickerAlphaMask,
+  removeUniformBackgroundFast,
   resolveCutoutWorkerConfig,
   upscaleAlphaMaskBilinear,
 } from './cutoutMask';
@@ -101,4 +104,55 @@ test('aggregateFileDownloadProgress sums loaded and total bytes cleanly', () => 
   });
   assert.equal(pct, 50);
   assert.equal(aggregateFileDownloadProgress({}), 0);
+});
+
+test('extractAlphaFromModelData applies sigmoid cleanly for raw neural logits', () => {
+  const logits = new Float32Array([-6, 0, 6, -2]);
+  const alpha = extractAlphaFromModelData(logits, 2, 2, 1);
+  assert.ok(alpha[0] <= 2);
+  assert.ok(alpha[1] >= 126 && alpha[1] <= 129);
+  assert.ok(alpha[2] >= 253);
+  assert.ok(alpha[3] >= 25 && alpha[3] <= 36);
+});
+
+test('removeUniformBackgroundFast isolates central subject cleanly on white background', () => {
+  const w = 16;
+  const h = 16;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const p4 = (y * w + x) * 4;
+      const inSubject = x >= 5 && x <= 10 && y >= 5 && y <= 10;
+      rgba[p4] = inSubject ? 220 : 255;
+      rgba[p4 + 1] = inSubject ? 40 : 255;
+      rgba[p4 + 2] = inSubject ? 40 : 255;
+      rgba[p4 + 3] = 255;
+    }
+  }
+  const res = removeUniformBackgroundFast(rgba, w, h, { requireCleanBorder: true });
+  assert.ok(res !== null);
+  assert.equal(res.rgba[3], 0);
+  assert.equal(res.rgba[(7 * w + 7) * 4 + 3], 255);
+  assert.equal(detectHasTransparency(res.rgba, w, h), true);
+});
+
+test('polishStickerAlphaMask suppresses faint haze and removes isolated dust speckles', () => {
+  const w = 24;
+  const h = 24;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+  const alpha = new Uint8Array(w * h).fill(15); // faint background clouds <= 22
+
+  // Main subject block (10x10)
+  for (let y = 6; y < 16; y += 1) {
+    for (let x = 6; x < 16; x += 1) {
+      alpha[y * w + x] = 245;
+    }
+  }
+  // Single stray dust pixel in top corner
+  alpha[1 * w + 1] = 240;
+
+  const polished = polishStickerAlphaMask(alpha, rgba, w, h);
+  assert.equal(polished.alpha[0], 0);
+  assert.equal(polished.alpha[1 * w + 1], 0);
+  assert.equal(polished.alpha[10 * w + 10], 255);
 });

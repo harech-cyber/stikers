@@ -6,9 +6,7 @@ import { resolveDefaultWhiteBorderMm } from '../utils/stickerRenderCache';
 import {
   Button,
   EmptyState,
-  IconDownload,
   IconScissors,
-  IconWand,
   ProgressBar,
   Slider,
 } from './ui';
@@ -18,11 +16,10 @@ interface CutoutControlsPanelProps {
   readonly selectedSticker: StickerRecord | null;
   readonly cutoutJob: CutoutJobState | undefined;
   readonly hasMultipleItems: boolean;
+  readonly compactMobile?: boolean;
   readonly onRemoveBackground: () => void;
-  readonly onOpenCutoutLab: () => void;
   readonly onSendToSheet: () => void;
   readonly onSendAndNext: () => void;
-  readonly onDownloadPng: () => void;
 }
 
 const BORDER_PRESETS_MM = [0, 2, 3, 5] as const;
@@ -32,11 +29,10 @@ export function CutoutControlsPanel({
   selectedSticker,
   cutoutJob,
   hasMultipleItems,
+  compactMobile = false,
   onRemoveBackground,
-  onOpenCutoutLab,
   onSendToSheet,
   onSendAndNext,
-  onDownloadPng,
 }: CutoutControlsPanelProps) {
   const { t } = useI18n();
   const setCutoutWhiteBorder = useStudioStore((s) => s.setCutoutWhiteBorder);
@@ -79,9 +75,9 @@ export function CutoutControlsPanel({
   ];
 
   return (
-    <div data-testid="cutout-controls-panel" className="flex flex-col gap-3.5">
+    <div data-testid="cutout-controls-panel" className="flex flex-col gap-3">
       {/* Photo & Library Status Card */}
-      <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] p-3.5 flex flex-col gap-2">
+      <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] p-3 flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-sm font-semibold text-[var(--color-text)] truncate">
             {selectedItem.name}
@@ -113,56 +109,6 @@ export function CutoutControlsPanel({
         </div>
       </div>
 
-      {/* Precision Cutout Lab Button */}
-      <Button
-        variant="secondary"
-        fullWidth
-        disabled={!canProcess}
-        onClick={onOpenCutoutLab}
-        icon={<IconWand size={17} className="text-[var(--color-primary)]" />}
-        data-testid="open-cutout-lab-button"
-        className="border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] hover:bg-[var(--color-accent-soft)]/80 text-[var(--color-primary)]"
-      >
-        {t.studio.openCutoutLabAction}
-      </Button>
-
-      {/* Shape Masks */}
-      <div
-        data-testid="shape-mask-control"
-        className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] p-3.5 flex flex-col gap-2"
-      >
-        <span className="text-xs font-semibold text-[var(--color-text)]">
-          {t.studio.shapeMaskLabel}
-        </span>
-        <div className="grid grid-cols-5 gap-1.5">
-          {shapeOptions.map(({ id, label, Icon }) => {
-            const active = activeShapeMask === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                disabled={!canProcess}
-                onClick={() => void applyShapeMaskToInbox(selectedItem.id, id)}
-                aria-pressed={active}
-                data-testid={`shape-mask-${id}`}
-                className={`min-h-[46px] px-1 py-1 rounded-[10px] border flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold active:scale-[0.97] transition-[color,background-color,border-color,transform] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
-                  active
-                    ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
-                    : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:border-[var(--color-primary)]/40'
-                }`}
-              >
-                {id === 'none' ? (
-                  <IconScissors size={14} />
-                ) : (
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span className="truncate max-w-full">{label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
       {/* Smooth White Sticker Border Control */}
       <div
         data-testid="cutout-white-border-control"
@@ -181,29 +127,70 @@ export function CutoutControlsPanel({
           onChangeValue={(next) => void setCutoutWhiteBorder(selectedItem.id, next)}
         />
 
-        <div className="grid grid-cols-4 gap-1.5">
-          {BORDER_PRESETS_MM.map((preset) => {
-            const active = Math.abs(whiteBorderMm - preset) < 0.05;
-            return (
-              <button
-                key={preset}
-                type="button"
-                disabled={!canProcess}
-                onClick={() => void setCutoutWhiteBorder(selectedItem.id, preset)}
-                aria-pressed={active}
-                data-testid={`cutout-border-preset-${preset}`}
-                className={`min-h-[44px] rounded-[10px] border text-xs font-semibold tabular-nums active:scale-[0.97] transition-[color,background-color,border-color,transform] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
-                  active
-                    ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
-                    : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:border-[var(--color-primary)]/40'
-                }`}
-              >
-                {preset} {t.studio.mmUnit}
-              </button>
-            );
-          })}
-        </div>
+        {!compactMobile && (
+          <div className="grid grid-cols-4 gap-1.5">
+            {BORDER_PRESETS_MM.map((preset) => {
+              const active = Math.abs(whiteBorderMm - preset) < 0.05;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  disabled={!canProcess}
+                  onClick={() => void setCutoutWhiteBorder(selectedItem.id, preset)}
+                  aria-pressed={active}
+                  data-testid={`cutout-border-preset-${preset}`}
+                  className={`min-h-[42px] rounded-[10px] border text-xs font-semibold tabular-nums active:scale-[0.97] transition-[color,background-color,border-color,transform] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
+                    active
+                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:border-[var(--color-primary)]/40'
+                  }`}
+                >
+                  {preset} {t.studio.mmUnit}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
+
+      {/* Shape Masks (on Desktop dock; on mobile this lives permanently visible below preview) */}
+      {!compactMobile && (
+        <div
+          data-testid="shape-mask-control"
+          className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] p-3.5 flex flex-col gap-2"
+        >
+          <span className="text-xs font-semibold text-[var(--color-text)]">
+            {t.studio.shapeMaskLabel}
+          </span>
+          <div className="grid grid-cols-5 gap-1.5">
+            {shapeOptions.map(({ id, label, Icon }) => {
+              const active = activeShapeMask === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={!canProcess}
+                  onClick={() => void applyShapeMaskToInbox(selectedItem.id, id)}
+                  aria-pressed={active}
+                  data-testid={`shape-mask-${id}`}
+                  className={`min-h-[46px] px-1 py-1 rounded-[10px] border flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold active:scale-[0.97] transition-[color,background-color,border-color,transform] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
+                    active
+                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:border-[var(--color-primary)]/40'
+                  }`}
+                >
+                  {id === 'none' ? (
+                    <IconScissors size={14} />
+                  ) : (
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="truncate max-w-full">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Download / Inference Progress */}
       {isRunning && cutoutJob && (
@@ -231,56 +218,58 @@ export function CutoutControlsPanel({
         </div>
       )}
 
-      {/* Primary Background Removal Button */}
-      <Button
-        variant="primary"
-        fullWidth
-        loading={isRunning}
-        disabled={!canProcess}
-        onClick={onRemoveBackground}
-        icon={<IconScissors size={17} />}
-        data-testid="dock-remove-bg-button"
-      >
-        {selectedSticker ? t.studio.rerunCutoutAction : t.studio.removeBackgroundAction}
-      </Button>
+      {/* Desktop owns AI Remove BG + Send to Sheet here (mobile owns them in the floating primary bar) */}
+      {!compactMobile && (
+        <>
+          <Button
+            variant="primary"
+            fullWidth
+            loading={isRunning}
+            disabled={!canProcess}
+            onClick={onRemoveBackground}
+            icon={<IconScissors size={17} />}
+            data-testid="dock-remove-bg-button"
+          >
+            {selectedSticker ? t.studio.rerunCutoutAction : t.studio.removeBackgroundAction}
+          </Button>
 
-      {/* Sheet Transfer Actions */}
-      <div className="grid grid-cols-1 gap-2">
+          <div className="grid grid-cols-1 gap-2">
+            <Button
+              variant="secondary"
+              fullWidth
+              disabled={!canSend}
+              onClick={onSendToSheet}
+              data-testid="dock-send-to-sheet-button"
+            >
+              {t.studio.sendToSheetAction}
+            </Button>
+
+            {hasMultipleItems && (
+              <Button
+                variant="secondary"
+                fullWidth
+                disabled={!canSend}
+                onClick={onSendAndNext}
+                data-testid="dock-send-and-next-button"
+              >
+                {t.studio.sendAndNextAction}
+              </Button>
+            )}
+          </div>
+        </>
+      )}
+
+      {compactMobile && hasMultipleItems && canSend && (
         <Button
           variant="secondary"
           fullWidth
-          disabled={!canSend}
-          onClick={onSendToSheet}
-          data-testid="dock-send-to-sheet-button"
+          onClick={onSendAndNext}
+          data-testid="dock-send-and-next-button"
         >
-          {t.studio.sendToSheetAction}
+          {t.studio.sendAndNextAction}
         </Button>
-
-        {hasMultipleItems && (
-          <Button
-            variant="secondary"
-            fullWidth
-            disabled={!canSend}
-            onClick={onSendAndNext}
-            data-testid="dock-send-and-next-button"
-          >
-            {t.studio.sendAndNextAction}
-          </Button>
-        )}
-      </div>
-
-      {/* Transparent PNG Download */}
-      <Button
-        variant="secondary"
-        fullWidth
-        disabled={!selectedSticker || isRunning}
-        onClick={onDownloadPng}
-        icon={<IconDownload size={17} />}
-        data-testid="dock-download-png-button"
-        className="bg-[var(--color-slate)] hover:bg-[var(--color-slate-hover)] text-[var(--color-on-slate)] border-transparent"
-      >
-        {t.studio.downloadPngAction}
-      </Button>
+      )}
     </div>
   );
 }
+

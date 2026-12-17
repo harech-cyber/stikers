@@ -22,14 +22,14 @@ import {
   Button,
   EmptyState,
   IconClose,
-  IconDownload,
   IconTrash,
+  IconWand,
   SegmentedControl,
   Stepper,
   Switch,
 } from './ui';
 
-export type InspectorTabId = 'size' | 'style' | 'arrange' | 'export' | 'all';
+export type InspectorTabId = 'size' | 'style' | 'arrange' | 'all';
 
 interface SheetControlsPanelProps {
   readonly sheet: SheetPageRecord;
@@ -38,7 +38,7 @@ interface SheetControlsPanelProps {
   readonly activeInspectorTab?: InspectorTabId;
   readonly markUsedAreaMode?: boolean;
   readonly onToggleMarkUsedArea?: () => void;
-  readonly onOpenExport?: () => void;
+  readonly onOpenCutoutLabForInbox?: (inboxId: string) => void;
   readonly onDeletePlacementWithUndo?: (placementId: string) => void;
   readonly onClearUsedAreasWithUndo?: () => void;
 }
@@ -52,7 +52,7 @@ export function SheetControlsPanel({
   activeInspectorTab = 'all',
   markUsedAreaMode = false,
   onToggleMarkUsedArea,
-  onOpenExport,
+  onOpenCutoutLabForInbox,
   onDeletePlacementWithUndo,
   onClearUsedAreasWithUndo,
 }: SheetControlsPanelProps) {
@@ -249,7 +249,6 @@ export function SheetControlsPanel({
   const showSize = activeInspectorTab === 'all' || activeInspectorTab === 'size';
   const showStyle = activeInspectorTab === 'all' || activeInspectorTab === 'style';
   const showArrange = activeInspectorTab === 'all' || activeInspectorTab === 'arrange';
-  const showExportTab = activeInspectorTab === 'export';
 
   const inspectorHeaderCard = selectedPlacement && (
     <div className="flex flex-col gap-2">
@@ -302,38 +301,6 @@ export function SheetControlsPanel({
       )}
     </div>
   );
-
-  if (showExportTab) {
-    return (
-      <div className="flex flex-col gap-4">
-        <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] p-4 flex flex-col gap-3">
-          <h3 className="text-xs font-semibold text-[var(--color-text)]">
-            {t.studio.exportModalTitle}
-          </h3>
-          <p className="text-xs text-[var(--color-text-muted)] leading-relaxed">
-            {t.studio.exportModalSubtitle}
-          </p>
-          <div className="flex items-center justify-between text-xs text-[var(--color-text-muted)] tabular-nums border-t border-[var(--color-border)] pt-2.5">
-            <span>{sheet.paperSize}</span>
-            <span>
-              {page.widthMm} × {page.heightMm} {t.studio.mmUnit}
-            </span>
-          </div>
-          {onOpenExport && (
-            <Button
-              variant="primary"
-              fullWidth
-              icon={<IconDownload size={17} />}
-              onClick={onOpenExport}
-              data-testid="inspector-open-export-button"
-            >
-              {t.studio.dockExportAction}
-            </Button>
-          )}
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -439,12 +406,12 @@ export function SheetControlsPanel({
             </>
           )}
 
-          {/* STYLE TAB CONTROLS */}
-          {showStyle && (
-            <div className="flex flex-col gap-1.5">
+          {/* STICKER WHITE BORDER CONTROLS (surfaced immediately on Size tab AND Edges tab!) */}
+          {(showSize || showStyle) && (
+            <div className="flex flex-col gap-1.5 pt-1 border-t border-[var(--color-border)]/70">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-[var(--color-text-muted)]">
-                  {t.studio.whiteBorderMmLabel}
+                <span className="text-xs font-medium text-[var(--color-text-muted)]">
+                  {ui.stickerBorderTitle}
                 </span>
                 <span className="text-xs font-semibold tabular-nums text-[var(--color-primary)]">
                   {selectedWhiteBorderMm} {t.studio.mmUnit}
@@ -463,17 +430,29 @@ export function SheetControlsPanel({
                       }
                       aria-pressed={active}
                       data-testid={`sticker-border-preset-${preset}`}
-                      className={`min-h-[44px] rounded-[10px] border text-xs font-semibold tabular-nums active:scale-[0.97] transition-[color,background-color,border-color,transform] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
+                      className={`min-h-[42px] rounded-[10px] border text-xs font-semibold tabular-nums active:scale-[0.97] transition-[color,background-color,border-color,transform] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
                         active
                           ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
                           : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:border-[var(--color-primary)]/40'
                       }`}
                     >
-                      {preset} {t.studio.mmUnit}
+                      {preset === 0 ? ui.borderNone : `${preset} ${t.studio.mmUnit}`}
                     </button>
                   );
                 })}
               </div>
+
+              {onOpenCutoutLabForInbox && selectedInbox && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCutoutLabForInbox(selectedInbox.id)}
+                  data-testid="sheet-sticker-edit-cutout-button"
+                  className="mt-1 min-h-[40px] w-full px-3 rounded-[10px] border border-[var(--color-border)] bg-[var(--color-surface-2)] hover:bg-[var(--color-hover-bg)] text-xs font-semibold text-[var(--color-text)] inline-flex items-center justify-center gap-1.5 cursor-pointer active:scale-[0.98] transition-[background-color,transform]"
+                >
+                  <IconWand size={14} className="text-[var(--color-primary)]" />
+                  <span>{ui.manualEditAction}</span>
+                </button>
+              )}
             </div>
           )}
 

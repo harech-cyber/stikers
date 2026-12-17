@@ -6,20 +6,31 @@ import {
   TRANSFORMERS_CDN_URL,
   TRANSFORMERS_MODEL_ID,
   aggregateFileDownloadProgress,
-  applyAlphaMaskToRgba,
+  detectHasTransparency,
   extractAlphaFromModelData,
+  polishStickerAlphaMask,
+  removeUniformBackgroundFast,
   resolveCutoutWorkerConfig,
   upscaleAlphaMaskBilinear,
   type FileProgressEntry,
 } from '../utils/cutoutMask';
 
 export type CutoutEngineId = 'transformers-rmbg-1.4' | 'imgly-isnet-fp16';
+export type CutoutRemovalMode = 'auto' | 'ai' | 'solid';
 
-export interface BgRemoveWorkerRequest {
-  readonly requestId: string;
-  readonly blob: Blob;
-  readonly isPhone: boolean;
-}
+export type BgRemoveWorkerRequest =
+  | {
+      readonly kind?: 'remove';
+      readonly requestId: string;
+      readonly blob: Blob;
+      readonly isPhone: boolean;
+      readonly mode?: CutoutRemovalMode;
+    }
+  | {
+      readonly kind: 'warm';
+      readonly requestId: string;
+      readonly isPhone: boolean;
+    };
 
 export type BgRemoveWorkerResponse =
   | {
@@ -40,6 +51,10 @@ export type BgRemoveWorkerResponse =
       readonly height: number;
     }
   | {
+      readonly type: 'warmed';
+      readonly requestId: string;
+    }
+  | {
       readonly type: 'error';
       readonly requestId: string;
       readonly message: string;
@@ -54,6 +69,7 @@ interface DecodedImageRgba {
   readonly rgba: Uint8ClampedArray;
   readonly width: number;
   readonly height: number;
+  readonly inferenceBlob: Blob;
 }
 
 interface RawImageLike {
@@ -133,7 +149,7 @@ async function verifyWebGpuInWorker(): Promise<boolean> {
   }
 }
 
-async function decodeBlobToRgba(blob: Blob): Promise<DecodedImageRgba> {
+async function decodeBlobToRgba(blob: Blob, isPhone: boolean): Promise<DecodedImageRgba> {
   const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' });
   try {
     const width = bitmap.width;
@@ -145,10 +161,29 @@ async function decodeBlobToRgba(blob: Blob): Promise<DecodedImageRgba> {
     }
     ctx.drawImage(bitmap, 0, 0, width, height);
     const imgData = ctx.getImageData(0, 0, width, height);
+
+    // Pre-downscale giant camera photos strictly for AI inference so ONNX doesn't choke on 12MP decode
+    const maxInferEdge = isPhone ? 768 : 1024;
+    let inferenceBlob = blob;
+    if (Math.max(width, height) > maxInferEdge) {
+      const ratio = maxInferEdge / Math.max(width, height);
+      const iw = Math.max(64, Math.round(width * ratio));
+      const ih = Math.max(64, Math.round(height * ratio));
+      const inferCanvas = new OffscreenCanvas(iw, ih);
+      const inferCtx = inferCanvas.getContext('2d');
+      if (inferCtx) {
+        inferCtx.imageSmoothingEnabled = true;
+        inferCtx.imageSmoothingQuality = 'high';
+        inferCtx.drawImage(bitmap, 0, 0, iw, ih);
+        inferenceBlob = await inferCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.92 });
+      }
+    }
+
     return {
       rgba: imgData.data,
       width,
       height,
+      inferenceBlob,
     };
   } finally {
     bitmap.close();
@@ -203,7 +238,6 @@ function extractMaskFromTransformersResult(result: unknown): {
   width: number;
   height: number;
 } {
-  // Handle RawImage directly or [RawImage]
   const first = Array.isArray(result) ? result[0] : result;
   if (isRawImageLike(first)) {
     return {
@@ -252,18 +286,7 @@ function emitProgress(
   self.postMessage(msg);
 }
 
-async function runTransformersEngine(
-  requestId: string,
-  sourceBlob: Blob,
-  decoded: DecodedImageRgba,
-  isPhone: boolean,
-): Promise<{
-  readonly alpha: Uint8Array;
-  readonly maskWidth: number;
-  readonly maskHeight: number;
-}> {
-  emitProgress(requestId, 'downloading', 'transformers-rmbg-1.4', 0);
-
+async function initTransformersRuntime(isPhone: boolean) {
   if (!cachedTransformersMod) {
     const loaded = (await importModule(TRANSFORMERS_CDN_URL)) as unknown as TransformersModule;
     cachedTransformersMod = loaded;
@@ -283,6 +306,64 @@ async function runTransformersEngine(
     tf.env.backends.onnx.wasm.wasmPaths = cfg.wasmPaths;
     tf.env.backends.onnx.wasm.numThreads = cfg.numThreads;
   }
+  return { tf, cfg };
+}
+
+async function ensureAutoModelLoaded(
+  tf: TransformersModule,
+  device: 'webgpu' | 'wasm',
+  dtype: 'q8' | undefined,
+  progressCallback?: (info: Record<string, unknown>) => void,
+) {
+  if (!tf.AutoModel || !tf.AutoProcessor) {
+    throw new Error('AutoModel / AutoProcessor not exported');
+  }
+  const key = `${device}:${dtype ?? 'default'}`;
+  if (!cachedAutoModelPair || cachedAutoModelKey !== key) {
+    const modelOpts: Record<string, unknown> = {
+      config: { model_type: 'custom' },
+      device,
+      ...(progressCallback ? { progress_callback: progressCallback } : {}),
+    };
+    if (dtype) {
+      modelOpts.dtype = dtype;
+    }
+    const [model, processor] = await Promise.all([
+      tf.AutoModel.from_pretrained(TRANSFORMERS_MODEL_ID, modelOpts),
+      tf.AutoProcessor.from_pretrained(TRANSFORMERS_MODEL_ID, {
+        config: {
+          do_normalize: true,
+          do_pad: false,
+          do_rescale: true,
+          do_resize: true,
+          image_mean: [0.5, 0.5, 0.5],
+          image_std: [1, 1, 1],
+          resample: 2,
+          rescale_factor: 0.00392156862745098,
+          size: { width: 1024, height: 1024 },
+        },
+        ...(progressCallback ? { progress_callback: progressCallback } : {}),
+      }),
+    ]);
+    cachedAutoModelPair = { model, processor };
+    cachedAutoModelKey = key;
+  }
+  return cachedAutoModelPair;
+}
+
+async function runTransformersEngine(
+  requestId: string,
+  inferenceBlob: Blob,
+  decoded: DecodedImageRgba,
+  isPhone: boolean,
+): Promise<{
+  readonly alpha: Uint8Array;
+  readonly maskWidth: number;
+  readonly maskHeight: number;
+}> {
+  emitProgress(requestId, 'downloading', 'transformers-rmbg-1.4', 0);
+
+  const { tf, cfg } = await initTransformersRuntime(isPhone);
 
   const fileEntries: Record<string, FileProgressEntry> = {};
   let maxReportedPct = 0;
@@ -317,70 +398,31 @@ async function runTransformersEngine(
     }
   };
 
-  const runWithPipeline = async (
-    device: 'webgpu' | 'wasm',
-    dtype?: 'q8',
-  ) => {
-    const key = `${device}:${dtype ?? 'default'}`;
+  // Always prefer q8 quantized model on WASM so we never trigger a slow 176MB fp32 download on browsers
+  const preferredDtype: 'q8' = 'q8';
+
+  const runWithPipeline = async (device: 'webgpu' | 'wasm', dtype: 'q8') => {
+    const key = `${device}:${dtype}`;
     if (!cachedPipelineFn || cachedPipelineKey !== key) {
-      const opts: Record<string, unknown> = {
+      cachedPipelineFn = await tf.pipeline('background-removal', TRANSFORMERS_MODEL_ID, {
         device,
+        dtype,
         progress_callback: progressCallback,
-      };
-      if (dtype) {
-        opts.dtype = dtype;
-      }
-      cachedPipelineFn = await tf.pipeline('background-removal', TRANSFORMERS_MODEL_ID, opts);
+      });
       cachedPipelineKey = key;
     }
     emitProgress(requestId, 'processing', 'transformers-rmbg-1.4', null);
-    const rawImage = await tf.RawImage.fromBlob(sourceBlob);
+    const rawImage = await tf.RawImage.fromBlob(inferenceBlob);
     const output = await cachedPipelineFn(rawImage);
     return extractMaskFromTransformersResult(output);
   };
 
-  const runWithAutoModel = async (
-    device: 'webgpu' | 'wasm',
-    dtype?: 'q8',
-  ) => {
-    if (!tf.AutoModel || !tf.AutoProcessor) {
-      throw new Error('AutoModel / AutoProcessor not exported');
-    }
-    const key = `${device}:${dtype ?? 'default'}`;
-    if (!cachedAutoModelPair || cachedAutoModelKey !== key) {
-      const modelOpts: Record<string, unknown> = {
-        config: { model_type: 'custom' },
-        device,
-        progress_callback: progressCallback,
-      };
-      if (dtype) {
-        modelOpts.dtype = dtype;
-      }
-      const [model, processor] = await Promise.all([
-        tf.AutoModel.from_pretrained(TRANSFORMERS_MODEL_ID, modelOpts),
-        tf.AutoProcessor.from_pretrained(TRANSFORMERS_MODEL_ID, {
-          config: {
-            do_normalize: true,
-            do_pad: false,
-            do_rescale: true,
-            do_resize: true,
-            image_mean: [0.5, 0.5, 0.5],
-            image_std: [1, 1, 1],
-            resample: 2,
-            rescale_factor: 0.00392156862745098,
-            size: { width: 1024, height: 1024 },
-          },
-          progress_callback: progressCallback,
-        }),
-      ]);
-      cachedAutoModelPair = { model, processor };
-      cachedAutoModelKey = key;
-    }
-
+  const runWithAutoModel = async (device: 'webgpu' | 'wasm', dtype: 'q8') => {
+    const pair = await ensureAutoModelLoaded(tf, device, dtype, progressCallback);
     emitProgress(requestId, 'processing', 'transformers-rmbg-1.4', null);
-    const rawImage = await tf.RawImage.fromBlob(sourceBlob);
-    const processed = await cachedAutoModelPair.processor(rawImage);
-    const out = await cachedAutoModelPair.model({ input: processed.pixel_values });
+    const rawImage = await tf.RawImage.fromBlob(inferenceBlob);
+    const processed = await pair.processor(rawImage);
+    const out = await pair.model({ input: processed.pixel_values });
     const tensor = (out.output ?? Object.values(out)[0]) as {
       dims?: readonly number[];
       data?: Float32Array | Uint8Array;
@@ -399,27 +441,22 @@ async function runTransformersEngine(
     };
   };
 
-  // Primary attempt: resolved config (WebGPU if verified, else WASM; q8 on phones)
-  const attempts: Array<{ device: 'webgpu' | 'wasm'; dtype?: 'q8'; useAutoModel: boolean }> = [
-    { device: cfg.device, dtype: cfg.dtype, useAutoModel: false },
+  // Concise, fast attempt list (at most 2 q8 attempts before falling back to imgly isnet_quint8)
+  const attempts: Array<{ device: 'webgpu' | 'wasm'; useAutoModel: boolean }> = [
+    { device: cfg.device, useAutoModel: true },
   ];
   if (cfg.device === 'webgpu') {
-    attempts.push({ device: 'wasm', dtype: cfg.dtype, useAutoModel: false });
-  }
-  if (cfg.dtype === 'q8') {
-    attempts.push({ device: 'wasm', dtype: undefined, useAutoModel: false });
-  }
-  attempts.push({ device: 'wasm', dtype: cfg.dtype, useAutoModel: true });
-  if (cfg.dtype === 'q8') {
-    attempts.push({ device: 'wasm', dtype: undefined, useAutoModel: true });
+    attempts.push({ device: 'wasm', useAutoModel: true });
+  } else {
+    attempts.push({ device: 'wasm', useAutoModel: false });
   }
 
   let lastErr: unknown = null;
   for (const attempt of attempts) {
     try {
       const res = attempt.useAutoModel
-        ? await runWithAutoModel(attempt.device, attempt.dtype)
-        : await runWithPipeline(attempt.device, attempt.dtype);
+        ? await runWithAutoModel(attempt.device, preferredDtype)
+        : await runWithPipeline(attempt.device, preferredDtype);
       return {
         alpha: res.alpha,
         maskWidth: 'maskWidth' in res ? res.maskWidth : res.width,
@@ -439,7 +476,8 @@ async function runTransformersEngine(
 
 async function runImglyFallbackEngine(
   requestId: string,
-  sourceBlob: Blob,
+  inferenceBlob: Blob,
+  isPhone: boolean,
 ): Promise<{
   readonly alpha: Uint8Array;
   readonly maskWidth: number;
@@ -456,10 +494,10 @@ async function runImglyFallbackEngine(
   const fileEntries: Record<string, FileProgressEntry> = {};
   let maxPct = 0;
 
-  const resultBlob = await removeBackground(sourceBlob, {
+  const resultBlob = await removeBackground(inferenceBlob, {
     publicPath: IMGLY_PUBLIC_PATH,
     device: IMGLY_DEVICE,
-    model: IMGLY_MODEL_ID,
+    model: isPhone ? 'isnet_quint8' : IMGLY_MODEL_ID,
     output: {
       format: 'image/png',
       quality: 1,
@@ -484,52 +522,102 @@ async function runImglyFallbackEngine(
   });
 
   emitProgress(requestId, 'processing', 'imgly-isnet-fp16', 100);
-  const decodedResult = await decodeBlobToRgba(resultBlob);
-  return {
-    alpha: extractAlphaFromModelData(
-      decodedResult.rgba,
-      decodedResult.width,
-      decodedResult.height,
-      4,
-    ),
-    maskWidth: decodedResult.width,
-    maskHeight: decodedResult.height,
-  };
+  const bitmap = await createImageBitmap(resultBlob);
+  try {
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not decode fallback result');
+    ctx.drawImage(bitmap, 0, 0);
+    const data = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    return {
+      alpha: extractAlphaFromModelData(data, bitmap.width, bitmap.height, 4),
+      maskWidth: bitmap.width,
+      maskHeight: bitmap.height,
+    };
+  } finally {
+    bitmap.close();
+  }
 }
 
 self.addEventListener('message', async (event: MessageEvent<BgRemoveWorkerRequest>) => {
-  const { requestId, blob, isPhone } = event.data;
+  const req = event.data;
+  const { requestId, isPhone } = req;
+
+  if (req.kind === 'warm') {
+    try {
+      const { tf, cfg } = await initTransformersRuntime(isPhone);
+      await ensureAutoModelLoaded(tf, cfg.device, 'q8');
+      self.postMessage({ type: 'warmed', requestId } satisfies BgRemoveWorkerResponse);
+    } catch {
+      self.postMessage({ type: 'warmed', requestId } satisfies BgRemoveWorkerResponse);
+    }
+    return;
+  }
+
+  const { blob, mode = 'auto' } = req;
 
   try {
-    const decoded = await decodeBlobToRgba(blob);
+    const decoded = await decodeBlobToRgba(blob, isPhone);
     let engineUsed: CutoutEngineId = 'transformers-rmbg-1.4';
-    let maskAlpha: Uint8Array;
-    let maskWidth: number;
-    let maskHeight: number;
+    let compositedRgba: Uint8ClampedArray | null = null;
 
-    try {
-      const res = await runTransformersEngine(requestId, blob, decoded, isPhone);
-      maskAlpha = res.alpha;
-      maskWidth = res.maskWidth;
-      maskHeight = res.maskHeight;
-    } catch (primaryErr) {
-      console.warn('Primary background removal engine failed, switching to fallback:', primaryErr);
-      engineUsed = 'imgly-isnet-fp16';
-      const fallbackRes = await runImglyFallbackEngine(requestId, blob);
-      maskAlpha = fallbackRes.alpha;
-      maskWidth = fallbackRes.maskWidth;
-      maskHeight = fallbackRes.maskHeight;
+    // 1. Instant path for already-transparent PNG stickers
+    if (detectHasTransparency(decoded.rgba, decoded.width, decoded.height)) {
+      emitProgress(requestId, 'processing', engineUsed, 90);
+      const rawAlpha = new Uint8Array(decoded.width * decoded.height);
+      for (let i = 0; i < rawAlpha.length; i += 1) {
+        rawAlpha[i] = decoded.rgba[i * 4 + 3];
+      }
+      compositedRgba = polishStickerAlphaMask(rawAlpha, decoded.rgba, decoded.width, decoded.height).rgba;
     }
 
-    // Upscale alpha mask to full original oriented resolution & apply to original pixels
-    const upscaledAlpha = upscaleAlphaMaskBilinear(
-      maskAlpha,
-      maskWidth,
-      maskHeight,
-      decoded.width,
-      decoded.height,
-    );
-    const compositedRgba = applyAlphaMaskToRgba(decoded.rgba, upscaledAlpha);
+    // 2. Instant path (< 60ms) for clean solid/white background OR explicit solid-BG mode
+    if (!compositedRgba && (mode === 'solid' || mode === 'auto')) {
+      const fastRes = removeUniformBackgroundFast(decoded.rgba, decoded.width, decoded.height, {
+        requireCleanBorder: mode === 'auto',
+        tolerance: mode === 'solid' ? 46 : 30,
+      });
+      if (fastRes) {
+        emitProgress(requestId, 'processing', engineUsed, 95);
+        compositedRgba = fastRes.rgba;
+      }
+    }
+
+    // 3. Full AI segmentation path for photo / complex backgrounds
+    if (!compositedRgba) {
+      let maskAlpha: Uint8Array;
+      let maskWidth: number;
+      let maskHeight: number;
+
+      try {
+        const res = await runTransformersEngine(requestId, decoded.inferenceBlob, decoded, isPhone);
+        maskAlpha = res.alpha;
+        maskWidth = res.maskWidth;
+        maskHeight = res.maskHeight;
+      } catch (primaryErr) {
+        console.warn('Primary background removal engine failed, switching to fallback:', primaryErr);
+        engineUsed = 'imgly-isnet-fp16';
+        const fallbackRes = await runImglyFallbackEngine(requestId, decoded.inferenceBlob, isPhone);
+        maskAlpha = fallbackRes.alpha;
+        maskWidth = fallbackRes.maskWidth;
+        maskHeight = fallbackRes.maskHeight;
+      }
+
+      const upscaledAlpha = upscaleAlphaMaskBilinear(
+        maskAlpha,
+        maskWidth,
+        maskHeight,
+        decoded.width,
+        decoded.height,
+      );
+      compositedRgba = polishStickerAlphaMask(
+        upscaledAlpha,
+        decoded.rgba,
+        decoded.width,
+        decoded.height,
+      ).rgba;
+    }
+
     const { cutoutBlob, thumbnailBlob } = await encodeRgbaToPngAndThumb(
       compositedRgba,
       decoded.width,

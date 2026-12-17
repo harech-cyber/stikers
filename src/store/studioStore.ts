@@ -26,7 +26,7 @@ import {
 import type { SupportedLocale } from '../config';
 import type { StudioIntent, StudioTab } from '../i18n/types';
 import { createWorkspaceBackupZipBlob, restoreWorkspaceFromBackupZip } from '../utils/backupZip';
-import { runBgRemovalInWorker } from '../utils/bgRemoveClient';
+import { runBgRemovalInWorker, type CutoutRemovalMode } from '../utils/bgRemoveClient';
 import { filterValidImageFiles, processImageFile } from '../utils/imageIngest';
 import {
   PackCancelledError,
@@ -120,6 +120,7 @@ interface StudioStoreState {
   readonly runBackgroundRemoval: (
     inboxId: string,
     options?: {
+      readonly mode?: CutoutRemovalMode;
       readonly onSuccess?: (engine: CutoutEngineId) => void;
       readonly onError?: (message: string) => void;
     },
@@ -627,6 +628,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
 
       try {
         const result = await runBgRemovalInWorker(sourceBlob, {
+          mode: options?.mode ?? 'auto',
           onProgress: (ev) => {
             set((prev) => {
               const existing = prev.cutoutJobs[inboxId];

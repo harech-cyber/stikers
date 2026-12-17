@@ -11,14 +11,18 @@ import {
   ArrowLeftRight,
   Brush,
   Eraser,
+  Hand,
   Lasso,
   Pipette,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type { InboxRecord, StickerRecord } from '../db/models';
 import { useI18n } from '../i18n/I18nContext';
+import { getUiCopy } from '../i18n/uiCopy';
 import { useTheme } from '../theme/ThemeContext';
 import {
   Button,
@@ -42,6 +46,7 @@ import {
   createEmptyLabHistory,
   createTiledMaskFromAlpha,
   flattenTiledMaskToAlpha,
+  getLayerPixelAlpha,
   pushLabHistoryEntry,
   redoLabHistoryStep,
   undoLabHistoryStep,
@@ -55,6 +60,8 @@ interface CutoutLabModalProps {
   readonly open: boolean;
   readonly inboxItem: InboxRecord | null;
   readonly sticker: StickerRecord | null;
+  readonly whiteBorderMm?: number;
+  readonly onChangeWhiteBorder?: (mm: number) => void;
   readonly onClose: () => void;
   readonly onApply: (params: {
     readonly inboxId: string;
@@ -64,6 +71,8 @@ interface CutoutLabModalProps {
     readonly height: number;
   }) => Promise<void>;
 }
+
+const LAB_BORDER_PRESETS_MM = [0, 2, 3, 5] as const;
 
 const ZOOM_PRESETS = [
   { label: 'Fit', value: -1 },
@@ -77,10 +86,13 @@ export function CutoutLabModal({
   open,
   inboxItem,
   sticker,
+  whiteBorderMm,
+  onChangeWhiteBorder,
   onClose,
   onApply,
 }: CutoutLabModalProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const ui = getUiCopy(locale);
   const { resolvedTheme } = useTheme();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -91,7 +103,10 @@ export function CutoutLabModal({
   const [hardness, setHardness] = useState<number>(85);
   const [tolerance, setTolerance] = useState<number>(26);
   const [refinement, setRefinement] = useState<EdgeRefinementParams>(DEFAULT_EDGE_REFINEMENT);
-  const [showRefinePanel, setShowRefinePanel] = useState<boolean>(true);
+  const [showRefinePanel, setShowRefinePanel] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+  );
+  const [isPanDragging, setIsPanDragging] = useState<boolean>(false);
 
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -184,6 +199,43 @@ export function CutoutLabModal({
     }
     setRenderTick((n) => n + 1);
   }, []);
+
+  // Fast 60fps partial patch blit during active brush stroke
+  const blitBrushDirtyRect = useCallback(
+    (x0: number, y0: number, x1: number, y1: number, radiusPx: number) => {
+      const src = sourceDataRef.current;
+      const layer = maskLayerRef.current;
+      if (!src || !layer) return;
+      const ctx = src.compositeCanvas.getContext('2d');
+      if (!ctx) return;
+
+      const r = Math.ceil(Math.max(1, radiusPx)) + 2;
+      const minX = Math.max(0, Math.floor(Math.min(x0, x1) - r));
+      const maxX = Math.min(src.width - 1, Math.ceil(Math.max(x0, x1) + r));
+      const minY = Math.max(0, Math.floor(Math.min(y0, y1) - r));
+      const maxY = Math.min(src.height - 1, Math.ceil(Math.max(y0, y1) + r));
+      const w = maxX - minX + 1;
+      const h = maxY - minY + 1;
+      if (w <= 0 || h <= 0) return;
+
+      const patch = new Uint8ClampedArray(w * h * 4);
+      for (let py = minY; py <= maxY; py += 1) {
+        const srcRow = py * src.width;
+        const dstRow = (py - minY) * w;
+        for (let px = minX; px <= maxX; px += 1) {
+          const s4 = (srcRow + px) * 4;
+          const d4 = (dstRow + (px - minX)) * 4;
+          patch[d4] = src.rgba[s4];
+          patch[d4 + 1] = src.rgba[s4 + 1];
+          patch[d4 + 2] = src.rgba[s4 + 2];
+          patch[d4 + 3] = getLayerPixelAlpha(layer, px, py);
+        }
+      }
+      ctx.putImageData(new ImageData(patch, w, h), minX, minY);
+      setRenderTick((n) => n + 1);
+    },
+    [],
+  );
 
   // ResizeObserver for stage canvas
   useEffect(() => {
@@ -526,24 +578,13 @@ export function CutoutLabModal({
       ctx.restore();
     }
 
-    // Precision Reticle & Touch Offset Cursor
+    // Precision Reticle (1:1 exact touch point — never offset or shifted)
     const cursor = touchCursorRef.current;
     if (cursor && (tool === 'erase' || tool === 'restore' || tool === 'wand' || tool === 'color-range')) {
       const sx = pan.x + cursor.imgX * zoom;
       const sy = pan.y + cursor.imgY * zoom;
 
       ctx.save();
-      if (cursor.isTouch) {
-        ctx.strokeStyle = touchGuideColor;
-        ctx.setLineDash([3, 3]);
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(cursor.fingerX, cursor.fingerY);
-        ctx.lineTo(sx, sy);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
-
       if (tool === 'erase' || tool === 'restore') {
         const radiusScreen = Math.max(4, (brushSize * 0.5) * zoom);
         ctx.strokeStyle = tool === 'erase' ? dangerColor : primaryColor;
@@ -551,14 +592,24 @@ export function CutoutLabModal({
         ctx.beginPath();
         ctx.arc(sx, sy, radiusScreen, 0, Math.PI * 2);
         ctx.stroke();
+
+        if (cursor.isTouch) {
+          // Outer visibility ring so users clearly see brush boundary around fingertip
+          ctx.strokeStyle = touchGuideColor;
+          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.arc(sx, sy, radiusScreen + 12, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       } else {
         ctx.strokeStyle = primaryColor;
         ctx.lineWidth = 1.75;
         ctx.beginPath();
-        ctx.moveTo(sx - 9, sy);
-        ctx.lineTo(sx + 9, sy);
-        ctx.moveTo(sx, sy - 9);
-        ctx.lineTo(sx, sy + 9);
+        ctx.moveTo(sx - 10, sy);
+        ctx.lineTo(sx + 10, sy);
+        ctx.moveTo(sx, sy - 10);
+        ctx.lineTo(sx, sy + 10);
         ctx.stroke();
       }
       ctx.restore();
@@ -568,17 +619,15 @@ export function CutoutLabModal({
   }, [open, viewport, zoom, pan, compareOpen, curtainRatio, tool, brushSize, renderTick, resolvedTheme]);
 
   const stageToImageCoords = useCallback(
-    (clientX: number, clientY: number, isTouch: boolean): { imgX: number; imgY: number; fingerX: number; fingerY: number } => {
+    (clientX: number, clientY: number): { imgX: number; imgY: number; fingerX: number; fingerY: number } => {
       const canvas = canvasRef.current;
       if (!canvas) return { imgX: 0, imgY: 0, fingerX: 0, fingerY: 0 };
       const rect = canvas.getBoundingClientRect();
       const fingerX = clientX - rect.left;
       const fingerY = clientY - rect.top;
-      // Offset cursor vertically on touch devices so fingertips never obscure pixel edits
-      const targetScreenY = isTouch ? fingerY - 42 : fingerY;
       return {
         imgX: (fingerX - pan.x) / zoom,
-        imgY: (targetScreenY - pan.y) / zoom,
+        imgY: (fingerY - pan.y) / zoom,
         fingerX,
         fingerY,
       };
@@ -603,8 +652,14 @@ export function CutoutLabModal({
     const localY = e.clientY - rect.top;
     activePointersRef.current.set(e.pointerId, { x: localX, y: localY });
 
-    // Two-finger pinch zoom & pan
+    // Two-finger pinch zoom & pan: restore any un-committed finger-1 tiles before pinching!
     if (activePointersRef.current.size === 2) {
+      if (brushSnapshotRef.current && brushSnapshotRef.current.size > 0) {
+        for (const [tileIdx, prevTile] of brushSnapshotRef.current.entries()) {
+          layer.tiles[tileIdx] = prevTile;
+        }
+        syncCompositeCanvas(refinement);
+      }
       brushSnapshotRef.current = null;
       lastBrushPtRef.current = null;
       lassoPtsRef.current = [];
@@ -638,8 +693,8 @@ export function CutoutLabModal({
       }
     }
 
-    // Middle click or Alt+drag pans viewport
-    if (e.button === 1 || e.altKey) {
+    // Pan tool, middle click, or Alt+drag pans viewport cleanly
+    if (tool === 'pan' || e.button === 1 || e.altKey) {
       panDragRef.current = {
         kind: 'pan',
         startX: e.clientX,
@@ -647,11 +702,12 @@ export function CutoutLabModal({
         basePanX: pan.x,
         basePanY: pan.y,
       };
+      setIsPanDragging(true);
       return;
     }
 
     const isTouch = e.pointerType === 'touch';
-    const pt = stageToImageCoords(e.clientX, e.clientY, isTouch);
+    const pt = stageToImageCoords(e.clientX, e.clientY);
     touchCursorRef.current = { ...pt, isTouch };
 
     if (tool === 'erase' || tool === 'restore') {
@@ -669,7 +725,7 @@ export function CutoutLabModal({
         mode: effectiveMode,
         prevSnapshots: snapshots,
       });
-      syncCompositeCanvas(refinement);
+      blitBrushDirtyRect(pt.imgX, pt.imgY, pt.imgX, pt.imgY, brushSize / 2);
       return;
     }
 
@@ -773,7 +829,7 @@ export function CutoutLabModal({
     }
 
     const isTouch = e.pointerType === 'touch';
-    const pt = stageToImageCoords(e.clientX, e.clientY, isTouch);
+    const pt = stageToImageCoords(e.clientX, e.clientY);
     touchCursorRef.current = { ...pt, isTouch };
 
     if (!src || !layer) {
@@ -782,10 +838,12 @@ export function CutoutLabModal({
     }
 
     if ((tool === 'erase' || tool === 'restore') && brushSnapshotRef.current && lastBrushPtRef.current) {
+      const x0 = lastBrushPtRef.current.x;
+      const y0 = lastBrushPtRef.current.y;
       applyBrushSegmentToTiledMask({
         layer,
-        x0: lastBrushPtRef.current.x,
-        y0: lastBrushPtRef.current.y,
+        x0,
+        y0,
         x1: pt.imgX,
         y1: pt.imgY,
         radiusPx: brushSize / 2,
@@ -794,7 +852,7 @@ export function CutoutLabModal({
         prevSnapshots: brushSnapshotRef.current,
       });
       lastBrushPtRef.current = { x: pt.imgX, y: pt.imgY };
-      syncCompositeCanvas(refinement);
+      blitBrushDirtyRect(x0, y0, pt.imgX, pt.imgY, brushSize / 2);
       return;
     }
 
@@ -820,6 +878,7 @@ export function CutoutLabModal({
     }
 
     panDragRef.current = null;
+    setIsPanDragging(false);
 
     const layer = maskLayerRef.current;
     if (layer && brushSnapshotRef.current) {
@@ -832,6 +891,9 @@ export function CutoutLabModal({
             tileDiffs: diffs,
           }),
         );
+        if (refinement.featherPx > 0 || refinement.shiftPx !== 0 || refinement.defringePct > 0) {
+          syncCompositeCanvas(refinement);
+        }
       }
       brushSnapshotRef.current = null;
       lastBrushPtRef.current = null;
@@ -893,6 +955,18 @@ export function CutoutLabModal({
     const cx = viewport.width / 2;
     const cy = viewport.height / 2;
     const nextZoom = Math.max(0.25, Math.min(32, value));
+    const ratio = nextZoom / zoom;
+    setZoom(nextZoom);
+    setPan({
+      x: cx - (cx - pan.x) * ratio,
+      y: cy - (cy - pan.y) * ratio,
+    });
+  };
+
+  const stepZoom = (factor: number) => {
+    const cx = viewport.width / 2;
+    const cy = viewport.height / 2;
+    const nextZoom = Math.max(0.25, Math.min(32, Math.round(zoom * factor * 100) / 100));
     const ratio = nextZoom / zoom;
     setZoom(nextZoom);
     setPan({
@@ -1075,7 +1149,9 @@ export function CutoutLabModal({
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
             onWheel={handleWheel}
-            className="block w-full h-full touch-none cursor-crosshair"
+            className={`block w-full h-full touch-none ${
+              tool === 'pan' ? (isPanDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-crosshair'
+            }`}
           />
 
           {/* Loading & Friendly Error States */}
@@ -1128,8 +1204,26 @@ export function CutoutLabModal({
             </span>
           )}
 
-          {/* Zoom Bar up to 3200% */}
+          {/* Zoom Bar up to 3200% with effortless step +/- */}
           <div className="absolute bottom-2.5 start-2.5 z-10 inline-flex items-center gap-1 p-1 rounded-[14px] frosted-panel border border-[var(--color-border)] shadow-[var(--shadow-subtle)] max-w-[calc(100%-1.25rem)] overflow-x-auto">
+            <button
+              type="button"
+              onClick={() => stepZoom(0.75)}
+              aria-label={t.studio.zoomOut}
+              data-testid="lab-zoom-out"
+              className="min-h-[40px] min-w-[38px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-text)] hover:bg-[var(--color-hover-bg)] active:scale-95 cursor-pointer"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => stepZoom(1.35)}
+              aria-label={t.studio.zoomIn}
+              data-testid="lab-zoom-in"
+              className="min-h-[40px] min-w-[38px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-text)] hover:bg-[var(--color-hover-bg)] active:scale-95 cursor-pointer"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
             {ZOOM_PRESETS.map((p) => {
               const active = p.value > 0 && Math.abs(zoom - p.value) < 0.05;
               return (
@@ -1138,7 +1232,7 @@ export function CutoutLabModal({
                   type="button"
                   onClick={() => applyZoomPreset(p.value)}
                   data-testid={`lab-zoom-${p.value < 0 ? 'fit' : `${p.value * 100}`}`}
-                  className={`min-h-[44px] px-2.5 rounded-[10px] text-xs font-semibold tabular-nums cursor-pointer whitespace-nowrap active:scale-95 transition-[color,background-color,transform] duration-200 ${
+                  className={`min-h-[40px] px-2.5 rounded-[10px] text-xs font-semibold tabular-nums cursor-pointer whitespace-nowrap active:scale-95 transition-[color,background-color,transform] duration-200 ${
                     active
                       ? 'bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
                       : 'text-[var(--color-text)] hover:bg-[var(--color-hover-bg)]'
@@ -1155,9 +1249,9 @@ export function CutoutLabModal({
         </div>
 
         {/* Tool & Edge Refinement Sidebar / Bottom Dock */}
-        <aside className="theme-surface shrink-0 w-full lg:w-[380px] max-h-[44vh] lg:max-h-none overflow-y-auto border-t lg:border-t-0 lg:border-s border-[var(--color-border)] bg-[var(--color-surface)] p-3 sm:p-4 pb-safe flex flex-col gap-3">
-          {/* 5 Precision Tools */}
-          <div className="grid grid-cols-5 gap-1.5">
+        <aside className="theme-surface shrink-0 w-full lg:w-[380px] max-h-[40vh] lg:max-h-none overflow-y-auto border-t lg:border-t-0 lg:border-s border-[var(--color-border)] bg-[var(--color-surface)] p-3 sm:p-4 pb-safe flex flex-col gap-2.5">
+          {/* 6 Precision Tools including single-finger Pan */}
+          <div className="grid grid-cols-6 gap-1.5">
             {(
               [
                 { id: 'erase', label: t.studio.labToolErase, renderIcon: () => <Eraser className="w-4 h-4 shrink-0" /> },
@@ -1165,6 +1259,7 @@ export function CutoutLabModal({
                 { id: 'wand', label: t.studio.labToolWand, renderIcon: () => <IconWand size={16} /> },
                 { id: 'color-range', label: t.studio.labToolColorRange, renderIcon: () => <Pipette className="w-4 h-4 shrink-0" /> },
                 { id: 'lasso', label: t.studio.labToolLasso, renderIcon: () => <Lasso className="w-4 h-4 shrink-0" /> },
+                { id: 'pan', label: ui.panToolLabel, renderIcon: () => <Hand className="w-4 h-4 shrink-0" /> },
               ] as const
             ).map((item) => {
               const active = tool === item.id;
@@ -1175,7 +1270,7 @@ export function CutoutLabModal({
                   onClick={() => setTool(item.id)}
                   aria-pressed={active}
                   data-testid={`lab-tool-${item.id}`}
-                  className={`min-h-[54px] px-1 py-1.5 rounded-[14px] border flex flex-col items-center justify-center gap-1 text-[11px] leading-tight font-semibold active:scale-[0.97] transition-[color,background-color,border-color,transform] duration-200 cursor-pointer ${
+                  className={`min-h-[50px] px-1 py-1 rounded-[12px] border flex flex-col items-center justify-center gap-1 text-[10px] leading-tight font-semibold active:scale-[0.97] transition-[color,background-color,border-color,transform] duration-200 cursor-pointer ${
                     active
                       ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
                       : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:border-[var(--color-primary)]/40'
@@ -1237,6 +1332,41 @@ export function CutoutLabModal({
                 onChangeValue={(v) => setTolerance(Math.round(v))}
                 testId="lab-tolerance-slider"
               />
+            </div>
+          )}
+
+          {/* Sticker White Border Presets directly inside Manual Lab */}
+          {onChangeWhiteBorder && typeof whiteBorderMm === 'number' && (
+            <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface-2)] p-2.5 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--color-text)]">
+                  {ui.stickerBorderTitle}
+                </span>
+                <span className="text-xs font-bold tabular-nums text-[var(--color-primary)]">
+                  {whiteBorderMm} {t.studio.mmUnit}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {LAB_BORDER_PRESETS_MM.map((preset) => {
+                  const active = Math.abs(whiteBorderMm - preset) < 0.05;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => onChangeWhiteBorder(preset)}
+                      aria-pressed={active}
+                      data-testid={`lab-border-preset-${preset}`}
+                      className={`min-h-[38px] rounded-[10px] border text-xs font-semibold tabular-nums cursor-pointer active:scale-95 transition-[color,background-color,border-color,transform] ${
+                        active
+                          ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                          : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)]/80 hover:text-[var(--color-text)]'
+                      }`}
+                    >
+                      {preset === 0 ? ui.borderNone : `${preset} ${t.studio.mmUnit}`}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 

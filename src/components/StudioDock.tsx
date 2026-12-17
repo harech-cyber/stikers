@@ -26,10 +26,9 @@ interface StudioDockProps {
   readonly miniSheetRef?: RefObject<HTMLDivElement | null>;
   readonly onToggleMarkUsedArea?: () => void;
   readonly onRemoveBackground: () => void;
-  readonly onOpenCutoutLab: () => void;
+  readonly onOpenCutoutLabForInbox?: (inboxId: string) => void;
   readonly onSendToSheet: () => void;
   readonly onSendAndNext: () => void;
-  readonly onDownloadPng: () => void;
   readonly onOpenExport: () => void;
   readonly onDeletePlacementWithUndo?: (placementId: string) => void;
   readonly onClearUsedAreasWithUndo?: () => void;
@@ -64,10 +63,9 @@ export function StudioDock({
   miniSheetRef,
   onToggleMarkUsedArea,
   onRemoveBackground,
-  onOpenCutoutLab,
+  onOpenCutoutLabForInbox,
   onSendToSheet,
   onSendAndNext,
-  onDownloadPng,
   onOpenExport,
   onDeletePlacementWithUndo,
   onClearUsedAreasWithUndo,
@@ -193,9 +191,8 @@ export function StudioDock({
       { id: 'size' as const, label: ui.inspectorSize, testId: 'inspector-tab-size' },
       { id: 'style' as const, label: ui.inspectorStyle, testId: 'inspector-tab-style' },
       { id: 'arrange' as const, label: ui.inspectorArrange, testId: 'inspector-tab-arrange' },
-      { id: 'export' as const, label: ui.inspectorExport, testId: 'inspector-tab-export' },
     ],
-    [ui.inspectorSize, ui.inspectorStyle, ui.inspectorArrange, ui.inspectorExport],
+    [ui.inspectorSize, ui.inspectorStyle, ui.inspectorArrange],
   );
 
   const title = activeTab === 'cutout' ? t.studio.dockTitleCutout : t.studio.dockTitleSheet;
@@ -209,11 +206,10 @@ export function StudioDock({
         selectedSticker={selectedSticker}
         cutoutJob={activeCutoutJob}
         hasMultipleItems={inboxItems.length > 1}
+        compactMobile={!isDesktop}
         onRemoveBackground={onRemoveBackground}
-        onOpenCutoutLab={onOpenCutoutLab}
         onSendToSheet={onSendToSheet}
         onSendAndNext={onSendAndNext}
-        onDownloadPng={onDownloadPng}
       />
     ) : activeSheet ? (
       <SheetControlsPanel
@@ -223,7 +219,7 @@ export function StudioDock({
         activeInspectorTab={inspectorTab}
         markUsedAreaMode={markUsedAreaMode}
         onToggleMarkUsedArea={onToggleMarkUsedArea}
-        onOpenExport={onOpenExport}
+        onOpenCutoutLabForInbox={onOpenCutoutLabForInbox}
         onDeletePlacementWithUndo={onDeletePlacementWithUndo}
         onClearUsedAreasWithUndo={onClearUsedAreasWithUndo}
       />

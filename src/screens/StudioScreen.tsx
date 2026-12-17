@@ -7,6 +7,7 @@ import {
   type DragEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { Circle, Heart, Square, Star, Zap } from 'lucide-react';
 import { BlobImage } from '../components/BlobImage';
 import { BrandLogo } from '../components/BrandLogo';
 import { CutoutLabModal } from '../components/CutoutLabModal';
@@ -39,6 +40,7 @@ import {
   IconScissors,
   IconSettings,
   IconSheet,
+  IconTrash,
   IconUndo,
   IconUpload,
   IconWand,
@@ -47,11 +49,12 @@ import {
   SegmentedControl,
   Tooltip,
 } from '../components/ui';
-import type { SheetPageRecord } from '../db/models';
+import type { CutoutShapeMaskId, SheetPageRecord } from '../db/models';
 import { useI18n } from '../i18n/I18nContext';
 import type { StudioTab } from '../i18n/types';
 import { getUiCopy } from '../i18n/uiCopy';
 import { useStudioStore } from '../store/studioStore';
+import { warmBgRemovalInWorker, type CutoutRemovalMode } from '../utils/bgRemoveClient';
 import type { ContourMaskInput, PackEffortLevel } from '../utils/contourPacker';
 import { analyzeFreeSpaceChips, type FreeSpaceChipSuggestion } from '../utils/freeSpaceAnalyzer';
 import { extractImageFilesFromClipboard } from '../utils/imageIngest';
@@ -64,6 +67,8 @@ import {
   resolveDefaultWhiteBorderMm,
   resolveStickerSourceBlob,
 } from '../utils/stickerRenderCache';
+
+const QUICK_BORDER_PRESETS_MM = [0, 2, 3, 5] as const;
 
 function CutoutStageImage({
   inboxId,
@@ -225,6 +230,8 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
   const rearrangeEverything = useStudioStore((s) => s.rearrangeEverything);
   const fitOrRepackAfterEnlarge = useStudioStore((s) => s.fitOrRepackAfterEnlarge);
   const applyPrecisionCutoutResult = useStudioStore((s) => s.applyPrecisionCutoutResult);
+  const setCutoutWhiteBorder = useStudioStore((s) => s.setCutoutWhiteBorder);
+  const applyShapeMaskToInbox = useStudioStore((s) => s.applyShapeMaskToInbox);
   const addUsedArea = useStudioStore((s) => s.addUsedArea);
   const removeUsedArea = useStudioStore((s) => s.removeUsedArea);
   const exportBackupZip = useStudioStore((s) => s.exportBackupZip);
@@ -357,6 +364,8 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
   const activeCutoutJob = selectedItem ? cutoutJobs[selectedItem.id] : undefined;
   const activeSheet =
     project.sheets.find((s) => s.id === project.activeSheetId) ?? project.sheets[0];
+  const selectedPlacement =
+    activeSheet?.placements.find((p) => p.id === selectedPlacementId) ?? null;
 
   const pageDims = useMemo(
     () =>
@@ -367,6 +376,16 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
   );
 
   const stickerMap = useMemo(() => new Map(stickers.map((s) => [s.inboxId, s])), [stickers]);
+
+  // Idle background-removal model warm-up when user has photos awaiting cutout
+  useEffect(() => {
+    const needsCutout = inboxItems.some((item) => !stickerMap.has(item.id));
+    if (!needsCutout) return;
+    const timer = setTimeout(() => {
+      warmBgRemovalInWorker();
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [inboxItems, stickerMap]);
 
   useEffect(() => {
     let cancelled = false;
@@ -543,19 +562,23 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
     }
   }, [rearrangeEverything, t.studio.sheetPrefix, showToast, t.system.packSuccessNotice]);
 
-  const handleRemoveBackground = useCallback(async () => {
-    if (!selectedItem) return;
-    await runBackgroundRemoval(selectedItem.id, {
-      onSuccess: () => showToast(t.system.cutoutSuccessNotice, 'success'),
-      onError: () => showToast(t.system.cutoutErrorNotice, 'error'),
-    });
-  }, [
-    selectedItem,
-    runBackgroundRemoval,
-    showToast,
-    t.system.cutoutSuccessNotice,
-    t.system.cutoutErrorNotice,
-  ]);
+  const handleRemoveBackground = useCallback(
+    async (mode: CutoutRemovalMode = 'auto') => {
+      if (!selectedItem) return;
+      await runBackgroundRemoval(selectedItem.id, {
+        mode,
+        onSuccess: () => showToast(t.system.cutoutSuccessNotice, 'success'),
+        onError: () => showToast(t.system.cutoutErrorNotice, 'error'),
+      });
+    },
+    [
+      selectedItem,
+      runBackgroundRemoval,
+      showToast,
+      t.system.cutoutSuccessNotice,
+      t.system.cutoutErrorNotice,
+    ],
+  );
 
   const handleSendSelectedToSheet = useCallback(() => {
     if (!selectedItem) return;
@@ -1375,7 +1398,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                       >
                         <div
                           ref={cutoutPreviewBoxRef}
-                          className="w-full h-[196px] sm:h-auto sm:max-h-[44vh] sm:min-h-[220px] rounded-[20px] border border-[var(--color-border)] cutout-checkerboard p-3 sm:p-4 flex items-center justify-center shadow-[var(--shadow-subtle)] overflow-hidden relative"
+                          className="w-full h-[176px] sm:h-auto sm:max-h-[44vh] sm:min-h-[220px] rounded-[20px] border border-[var(--color-border)] cutout-checkerboard p-3 sm:p-4 flex items-center justify-center shadow-[var(--shadow-subtle)] overflow-hidden relative"
                         >
                           <CutoutStageImage
                             inboxId={selectedItem.id}
@@ -1443,13 +1466,110 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                             </div>
                           )}
 
+                        {/* Always-visible Sticker White Border & Shape Masks on Mobile (Desktop shows these in the Right Dock) */}
+                        <div
+                          data-testid="cutout-quick-edge-bar"
+                          className="lg:hidden w-full max-w-lg rounded-[16px] border border-[var(--color-border)] bg-[var(--color-surface)] p-2.5 flex flex-col gap-2 shadow-[var(--shadow-subtle)]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-[var(--color-text)]">
+                              {ui.stickerBorderTitle}
+                            </span>
+                            <span className="text-xs font-bold tabular-nums text-[var(--color-primary)]">
+                              {resolveDefaultWhiteBorderMm(selectedItem, selectedSticker ?? undefined)}{' '}
+                              {t.studio.mmUnit}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {QUICK_BORDER_PRESETS_MM.map((preset) => {
+                              const currentBorder = resolveDefaultWhiteBorderMm(
+                                selectedItem,
+                                selectedSticker ?? undefined,
+                              );
+                              const active = Math.abs(currentBorder - preset) < 0.05;
+                              const disabled =
+                                selectedItem.state === 'processing' ||
+                                activeCutoutJob?.status === 'running';
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => void setCutoutWhiteBorder(selectedItem.id, preset)}
+                                  aria-pressed={active}
+                                  data-testid={`cutout-mobile-border-preset-${preset}`}
+                                  className={`min-h-[38px] rounded-[10px] border text-xs font-semibold tabular-nums active:scale-[0.97] transition-[color,background-color,border-color,transform] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
+                                    active
+                                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)]'
+                                  }`}
+                                >
+                                  {preset === 0 ? ui.borderNone : `${preset} ${t.studio.mmUnit}`}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="grid grid-cols-5 gap-1">
+                            {(
+                              [
+                                { id: 'none', label: t.studio.shapeMaskNone, Icon: Circle },
+                                { id: 'circle', label: t.studio.shapeMaskCircle, Icon: Circle },
+                                {
+                                  id: 'rounded-square',
+                                  label: t.studio.shapeMaskRoundedSquare,
+                                  Icon: Square,
+                                },
+                                { id: 'heart', label: t.studio.shapeMaskHeart, Icon: Heart },
+                                { id: 'star', label: t.studio.shapeMaskStar, Icon: Star },
+                              ] as ReadonlyArray<{
+                                readonly id: CutoutShapeMaskId;
+                                readonly label: string;
+                                readonly Icon: typeof Circle;
+                              }>
+                            ).map(({ id, label, Icon }) => {
+                              const activeShape =
+                                selectedSticker?.shapeMask ?? selectedItem.shapeMask ?? 'none';
+                              const active = activeShape === id;
+                              const disabled =
+                                selectedItem.state === 'processing' ||
+                                activeCutoutJob?.status === 'running';
+                              return (
+                                <button
+                                  key={id}
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => void applyShapeMaskToInbox(selectedItem.id, id)}
+                                  aria-pressed={active}
+                                  data-testid={`mobile-shape-mask-${id}`}
+                                  className={`min-h-[38px] px-1 rounded-[10px] border flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold active:scale-[0.97] cursor-pointer disabled:opacity-45 disabled:pointer-events-none ${
+                                    active
+                                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80'
+                                  }`}
+                                >
+                                  {id === 'none' ? (
+                                    <IconScissors size={12} />
+                                  ) : (
+                                    <Icon className="w-3 h-3 shrink-0" />
+                                  )}
+                                  <span className="truncate max-w-full">{label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Non-duplicating stage action strip:
+                            Desktop Right Dock owns AI Remove BG & Send-to-Sheet;
+                            Mobile Floating Primary Bar owns primary Remove BG / Send-to-Sheet;
+                            Stage owns Instant Solid-BG, Manual Edit Lab, and Download PNG */}
                         <div
                           data-testid="cutout-stage-actions"
                           className="w-full max-w-lg flex flex-col gap-2"
                         >
-                          <div className="grid grid-cols-2 gap-2">
+                          <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
                             <Button
-                              variant="primary"
+                              variant="secondary"
                               size="sm"
                               fullWidth
                               loading={activeCutoutJob?.status === 'running'}
@@ -1458,31 +1578,14 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                                 selectedItem.state === 'error' ||
                                 activeCutoutJob?.status === 'running'
                               }
-                              onClick={() => void handleRemoveBackground()}
-                              icon={<IconScissors size={15} />}
-                              data-testid="cutout-remove-bg-button"
+                              onClick={() => void handleRemoveBackground('solid')}
+                              icon={<Zap className="w-4 h-4 shrink-0 text-[var(--color-primary)]" />}
+                              data-testid="solid-bg-quick-button"
+                              className="px-2 text-[11px] sm:text-xs"
                             >
-                              {selectedSticker
-                                ? t.studio.rerunCutoutAction
-                                : t.studio.removeBackgroundAction}
+                              {ui.solidBgQuickAction}
                             </Button>
 
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              fullWidth
-                              disabled={
-                                selectedItem.state === 'processing' ||
-                                selectedItem.state === 'error'
-                              }
-                              onClick={handleSendSelectedToSheet}
-                              data-testid="cutout-send-to-sheet-button"
-                            >
-                              {t.studio.sendToSheetAction}
-                            </Button>
-                          </div>
-
-                          <div className="grid grid-cols-2 gap-2">
                             <Button
                               variant="secondary"
                               size="sm"
@@ -1495,9 +1598,9 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                               onClick={() => setLabInboxId(selectedItem.id)}
                               icon={<IconWand size={15} className="text-[var(--color-primary)]" />}
                               data-testid="cutout-stage-open-lab-button"
-                              className="border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] text-[var(--color-primary)]"
+                              className="border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] text-[var(--color-primary)] px-2 text-[11px] sm:text-xs"
                             >
-                              {t.studio.openCutoutLabAction}
+                              {ui.manualEditAction}
                             </Button>
 
                             <Button
@@ -1508,23 +1611,21 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                               onClick={() => void handleDownloadCutoutPng()}
                               icon={<IconDownload size={15} />}
                               data-testid="cutout-download-png-button"
-                              className="bg-[var(--color-slate)] hover:bg-[var(--color-slate-hover)] text-[var(--color-on-slate)] border-transparent"
+                              className="bg-[var(--color-slate)] hover:bg-[var(--color-slate-hover)] text-[var(--color-on-slate)] border-transparent px-2 text-[11px] sm:text-xs"
                             >
                               {t.studio.downloadPngAction}
                             </Button>
                           </div>
 
-                          {inboxItems.length > 1 && (
+                          {inboxItems.length > 1 && selectedSticker && (
                             <Button
                               variant="secondary"
                               size="sm"
                               fullWidth
-                              disabled={
-                                selectedItem.state === 'processing' ||
-                                selectedItem.state === 'error'
-                              }
+                              disabled={selectedItem.state === 'processing'}
                               onClick={handleSendAndNext}
                               data-testid="cutout-send-and-next-button"
+                              className="lg:hidden"
                             >
                               {t.studio.sendAndNextAction}
                             </Button>
@@ -1624,6 +1725,71 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                         </div>
                       )}
 
+                      {!markUsedAreaMode && selectedPlacement && (
+                        <div
+                          data-testid="mobile-sheet-edge-strip"
+                          className="lg:hidden shrink-0 px-2.5 py-1.5 bg-[var(--color-surface)] border-b border-[var(--color-border)] flex items-center justify-between gap-1.5"
+                        >
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className="text-[11px] font-semibold text-[var(--color-text-muted)] whitespace-nowrap">
+                              {ui.inspectorStyle} ({t.studio.mmUnit}):
+                            </span>
+                            {QUICK_BORDER_PRESETS_MM.map((preset) => {
+                              const placedItem = inboxItems.find(
+                                (i) => i.id === selectedPlacement.inboxId,
+                              );
+                              const placedSticker = stickerMap.get(selectedPlacement.inboxId);
+                              const curBorder =
+                                selectedPlacement.whiteBorderMm ??
+                                resolveDefaultWhiteBorderMm(placedItem, placedSticker);
+                              const active = Math.abs(curBorder - preset) < 0.05;
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  disabled={selectedPlacement.locked}
+                                  onClick={() =>
+                                    updatePlacement(selectedPlacement.id, {
+                                      whiteBorderMm: preset,
+                                    })
+                                  }
+                                  aria-pressed={active}
+                                  data-testid={`mobile-sheet-border-${preset}`}
+                                  className={`min-h-[34px] min-w-[30px] px-1.5 rounded-[8px] border text-[11px] font-semibold tabular-nums cursor-pointer active:scale-95 disabled:opacity-45 ${
+                                    active
+                                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]'
+                                  }`}
+                                >
+                                  {preset}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setLabInboxId(selectedPlacement.inboxId)}
+                              data-testid="mobile-sheet-manual-edit"
+                              className="min-h-[34px] px-2 rounded-[8px] border border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] text-[var(--color-primary)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer active:scale-95 whitespace-nowrap"
+                            >
+                              <IconWand size={12} />
+                              <span>{ui.manualEditAction}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={selectedPlacement.locked}
+                              onClick={() => handleDeletePlacementWithUndo(selectedPlacement.id)}
+                              aria-label={t.studio.deleteAction}
+                              data-testid="mobile-sheet-delete-sticker"
+                              className="min-h-[34px] min-w-[34px] rounded-[8px] text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] inline-flex items-center justify-center cursor-pointer active:scale-95 disabled:opacity-45"
+                            >
+                              <IconTrash size={14} />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       <div className="flex-1 min-h-0 flex flex-col relative">
                         <SheetCanvas
                           sheet={activeSheet}
@@ -1714,15 +1880,10 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
             paperUsedPct={paperStats.paperUsedPct}
             miniSheetRef={miniSheetRef}
             onToggleMarkUsedArea={() => setMarkUsedAreaMode((v) => !v)}
-            onRemoveBackground={() => void handleRemoveBackground()}
-            onOpenCutoutLab={() => {
-              if (selectedItem) {
-                setLabInboxId(selectedItem.id);
-              }
-            }}
+            onRemoveBackground={() => void handleRemoveBackground('auto')}
+            onOpenCutoutLabForInbox={(inboxId) => setLabInboxId(inboxId)}
             onSendToSheet={handleSendSelectedToSheet}
             onSendAndNext={handleSendAndNext}
-            onDownloadPng={() => void handleDownloadCutoutPng()}
             onOpenExport={() => setIsExportOpen(true)}
             onDeletePlacementWithUndo={handleDeletePlacementWithUndo}
             onClearUsedAreasWithUndo={handleClearUsedAreasWithUndo}
@@ -1877,6 +2038,16 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
         open={labInboxId !== null}
         inboxItem={labInboxItem}
         sticker={labSticker}
+        whiteBorderMm={
+          labInboxItem
+            ? resolveDefaultWhiteBorderMm(labInboxItem, labSticker ?? undefined)
+            : undefined
+        }
+        onChangeWhiteBorder={
+          labInboxItem
+            ? (mm) => void setCutoutWhiteBorder(labInboxItem.id, mm)
+            : undefined
+        }
         onClose={() => setLabInboxId(null)}
         onApply={async (res) => {
           await applyPrecisionCutoutResult(res);

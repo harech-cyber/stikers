@@ -3,7 +3,10 @@ import type {
   BgRemoveWorkerRequest,
   BgRemoveWorkerResponse,
   CutoutEngineId,
+  CutoutRemovalMode,
 } from '../workers/bgRemove.worker';
+
+export type { CutoutRemovalMode };
 
 export interface BgRemoveProgressEvent {
   readonly stage: 'downloading' | 'processing';
@@ -22,6 +25,7 @@ export interface BgRemoveSuccessResult {
 
 let bgWorker: Worker | null = null;
 let requestCounter = 0;
+let warmTriggered = false;
 
 interface PendingJob {
   readonly onProgress?: (event: BgRemoveProgressEvent) => void;
@@ -39,6 +43,10 @@ function getBgRemoveWorker(): Worker {
 
     bgWorker.addEventListener('message', (event: MessageEvent<BgRemoveWorkerResponse>) => {
       const data = event.data;
+      if (data.type === 'warmed') {
+        return;
+      }
+
       const pending = pendingJobs.get(data.requestId);
       if (!pending) return;
 
@@ -81,10 +89,27 @@ function getBgRemoveWorker(): Worker {
   return bgWorker;
 }
 
+export function warmBgRemovalInWorker(): void {
+  if (warmTriggered || typeof Worker === 'undefined') return;
+  warmTriggered = true;
+  try {
+    const worker = getBgRemoveWorker();
+    const payload: BgRemoveWorkerRequest = {
+      kind: 'warm',
+      requestId: `warm-${Date.now()}`,
+      isPhone: detectIsPhoneClient(),
+    };
+    worker.postMessage(payload);
+  } catch {
+    // Silent warm failure is fine; active removal will surface errors if needed
+  }
+}
+
 export function runBgRemovalInWorker(
   blob: Blob,
   options?: {
     readonly isPhone?: boolean;
+    readonly mode?: CutoutRemovalMode;
     readonly onProgress?: (event: BgRemoveProgressEvent) => void;
   },
 ): Promise<BgRemoveSuccessResult> {
@@ -104,9 +129,11 @@ export function runBgRemovalInWorker(
     });
 
     const payload: BgRemoveWorkerRequest = {
+      kind: 'remove',
       requestId,
       blob,
       isPhone: options?.isPhone ?? detectIsPhoneClient(),
+      mode: options?.mode ?? 'auto',
     };
 
     try {
