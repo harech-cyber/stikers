@@ -1,4 +1,4 @@
-export type SupportedLocale = 'ar' | 'en' | 'pt-BR' | 'fr';
+export type SupportedLocale = 'ar' | 'en' | 'fr';
 
 export interface BrandConfig {
   readonly id: string;
@@ -32,7 +32,6 @@ export const BRAND_CONFIG: BrandConfig = {
   names: {
     ar: 'ستيكرز',
     en: 'stikers',
-    'pt-BR': 'stikers',
     fr: 'stikers',
   },
   colors: {

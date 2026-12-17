@@ -83,9 +83,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
           <span className="text-xs sm:text-[13px] font-semibold text-[var(--color-text)]">
             {t.nav.languageLabel}
           </span>
-          <div className="overflow-x-auto">
-            <LanguageSwitcher />
-          </div>
+          <LanguageSwitcher fullWidth />
         </section>
 
         {/* Local Backup & Restore ZIP */}

@@ -256,15 +256,17 @@ export function CutoutControlsPanel({
           {t.studio.sendToSheetAction}
         </Button>
 
-        <Button
-          variant="secondary"
-          fullWidth
-          disabled={!canSend}
-          onClick={onSendAndNext}
-          data-testid="dock-send-and-next-button"
-        >
-          {hasMultipleItems ? t.studio.sendAndNextAction : t.studio.sendToSheetAction}
-        </Button>
+        {hasMultipleItems && (
+          <Button
+            variant="secondary"
+            fullWidth
+            disabled={!canSend}
+            onClick={onSendAndNext}
+            data-testid="dock-send-and-next-button"
+          >
+            {t.studio.sendAndNextAction}
+          </Button>
+        )}
       </div>
 
       {/* Transparent PNG Download */}

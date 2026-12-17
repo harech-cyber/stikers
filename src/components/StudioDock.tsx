@@ -35,7 +35,7 @@ interface StudioDockProps {
   readonly onClearUsedAreasWithUndo?: () => void;
 }
 
-const PEEK_HEIGHT = 108;
+const PEEK_HEIGHT = 96;
 
 function useIsDesktop(): boolean {
   const [isDesktop, setIsDesktop] = useState<boolean>(() => {

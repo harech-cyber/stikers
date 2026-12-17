@@ -234,18 +234,18 @@ export function ImageStrip({
     <section
       aria-label={t.studio.imageStripLabel}
       data-testid="image-strip"
-      className="shrink-0 bg-[var(--color-surface)] border-b border-[var(--color-border)] px-3 py-2"
+      className="shrink-0 bg-[var(--color-surface)] border-b border-[var(--color-border)] px-3 py-1.5"
     >
       {fileInputs}
 
-      <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+      <div className="flex items-center gap-2 overflow-x-auto">
         {/* Input Triggers: Gallery & Camera */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => galleryRef.current?.click()}
             data-testid="add-gallery-button"
-            className="touch-target inline-flex items-center gap-1.5 px-3 py-2 rounded-[14px] bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] active:scale-[0.97] text-[var(--color-on-primary)] text-xs font-semibold transition-[background-color,transform] cursor-pointer whitespace-nowrap shrink-0"
+            className="touch-target inline-flex items-center gap-1.5 px-3 py-2 rounded-[12px] bg-[var(--color-primary)] hover:bg-[var(--color-primary-hover)] active:scale-[0.97] text-[var(--color-on-primary)] text-xs font-semibold transition-[background-color,transform] cursor-pointer whitespace-nowrap shrink-0"
           >
             <IconGallery size={16} />
             <span>{t.studio.addFromGallery}</span>
@@ -255,14 +255,15 @@ export function ImageStrip({
             type="button"
             onClick={() => cameraRef.current?.click()}
             data-testid="add-camera-button"
-            className="touch-target inline-flex items-center gap-1.5 px-3 py-2 rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface-2)] hover:border-[var(--color-primary)] active:scale-[0.97] text-[var(--color-text)] text-xs font-medium transition-[border-color,transform] cursor-pointer whitespace-nowrap shrink-0"
+            aria-label={t.studio.addFromCamera}
+            className="touch-target inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-[12px] border border-[var(--color-border)] bg-[var(--color-surface-2)] hover:border-[var(--color-primary)] active:scale-[0.97] text-[var(--color-text)] text-xs font-medium transition-[border-color,transform] cursor-pointer whitespace-nowrap shrink-0"
           >
             <IconCamera size={16} />
             <span className="hidden sm:inline">{t.studio.addFromCamera}</span>
           </button>
         </div>
 
-        <span className="h-8 w-px bg-[var(--color-border)] shrink-0" aria-hidden="true" />
+        <span className="h-7 w-px bg-[var(--color-border)] shrink-0" aria-hidden="true" />
 
         {items.length === 0 ? (
           <p className="text-xs text-[var(--color-text-muted)] whitespace-nowrap">
@@ -282,7 +283,7 @@ export function ImageStrip({
                   role="listitem"
                   data-testid={`strip-item-${item.id}`}
                   data-state={item.state}
-                  className={`relative shrink-0 flex items-center gap-1.5 p-1 rounded-[14px] border transition-colors ${
+                  className={`relative shrink-0 flex items-center gap-1 p-1 rounded-[12px] border transition-colors ${
                     isSelected && activeTab === 'cutout'
                       ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)]'
                       : 'border-[var(--color-border)] bg-[var(--color-bg)]'
@@ -296,9 +297,9 @@ export function ImageStrip({
                     aria-pressed={activeTab === 'cutout' ? isSelected : undefined}
                     aria-label={`${item.name} — ${stateText}`}
                     data-testid={`strip-thumb-${item.id}`}
-                    className="relative flex items-center gap-2 text-start cursor-pointer rounded-[10px]"
+                    className="relative flex items-center text-start cursor-pointer rounded-[10px]"
                   >
-                    <div className="relative w-16 h-16 rounded-[10px] overflow-hidden border border-[var(--color-border)] cutout-checkerboard shrink-0">
+                    <div className="relative w-14 h-14 rounded-[9px] overflow-hidden border border-[var(--color-border)] cutout-checkerboard shrink-0">
                       <BlobImage
                         blob={stickerThumbMap.get(item.id) ?? item.thumbnailBlob ?? item.orientedBlob}
                         alt={item.name}
@@ -307,21 +308,21 @@ export function ImageStrip({
                       <span
                         title={stateText}
                         aria-hidden="true"
-                        className={`absolute top-1 start-1 w-2.5 h-2.5 rounded-full ring-2 ring-[var(--color-surface)] ${dotClass}`}
+                        className={`absolute top-1 start-1 w-2 h-2 rounded-full ring-2 ring-[var(--color-surface)] ${dotClass}`}
                       />
                     </div>
                   </button>
 
-                  <div className="flex flex-col gap-0.5 pe-0.5">
+                  <div className="flex flex-col gap-0.5">
                     {canAdd && (
                       <button
                         type="button"
                         onClick={() => onAddToSheet(item.id)}
                         aria-label={`${t.studio.addToSheet}: ${item.name}`}
                         data-testid={`strip-add-sheet-${item.id}`}
-                        className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-primary)] hover:bg-[var(--color-accent-soft)] active:scale-95 transition-[background-color,transform] cursor-pointer"
+                        className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-[8px] text-[var(--color-primary)] hover:bg-[var(--color-accent-soft)] active:scale-95 transition-[background-color,transform] cursor-pointer"
                       >
-                        <IconPlus size={15} />
+                        <IconPlus size={14} />
                       </button>
                     )}
 
@@ -330,9 +331,9 @@ export function ImageStrip({
                       onClick={() => onRemove(item.id)}
                       aria-label={`${t.studio.removeImage}: ${item.name}`}
                       data-testid={`strip-remove-${item.id}`}
-                      className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-text-muted)] hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] active:scale-95 transition-[color,background-color,transform] cursor-pointer"
+                      className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-[8px] text-[var(--color-text-muted)] hover:text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] active:scale-95 transition-[color,background-color,transform] cursor-pointer"
                     >
-                      <IconClose size={14} />
+                      <IconClose size={13} />
                     </button>
                   </div>
                 </div>

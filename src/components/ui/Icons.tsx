@@ -297,3 +297,29 @@ export function IconSearch(props: IconProps) {
     </Svg>
   );
 }
+
+export function IconGlobe(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3.5 9.5H20.5M3.5 14.5H20.5" />
+      <path d="M12 3C14.8 5.6 14.8 18.4 12 21C9.2 18.4 9.2 5.6 12 3Z" />
+    </Svg>
+  );
+}
+
+export function IconChevronDown(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M6 9L12 15L18 9" />
+    </Svg>
+  );
+}
+
+export function IconCheck(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M5 12.5L9.5 17L19 7.5" />
+    </Svg>
+  );
+}

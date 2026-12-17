@@ -17,17 +17,17 @@ test('defaults to Arabic RTL when stored locale is missing or invalid', () => {
 
 test('resolves all supported locales and correct text direction', () => {
   assert.equal(resolveInitialLocale('en'), 'en');
-  assert.equal(resolveInitialLocale('pt-BR'), 'pt-BR');
   assert.equal(resolveInitialLocale('fr'), 'fr');
+  assert.equal(resolveInitialLocale('pt-BR'), 'ar');
 
   assert.equal(getDirectionForLocale('en'), 'ltr');
-  assert.equal(getDirectionForLocale('pt-BR'), 'ltr');
   assert.equal(getDirectionForLocale('fr'), 'ltr');
-  assert.equal(isSupportedLocale('pt-BR'), true);
+  assert.equal(isSupportedLocale('fr'), true);
+  assert.equal(isSupportedLocale('pt-BR'), false);
   assert.equal(isSupportedLocale('de'), false);
 });
 
-test('all 4 locales provide non-empty strings across welcome and studio keys', () => {
+test('all 3 locales provide non-empty strings across welcome and studio keys', () => {
   for (const code of SUPPORTED_LOCALES) {
     const dict = TRANSLATIONS[code];
     assert.ok(dict.welcome.headline.length > 0);

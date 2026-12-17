@@ -1103,7 +1103,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                 {activeSheet.paperSize} · {pageDims.widthMm} × {pageDims.heightMm} {t.studio.mmUnit}
               </span>
             )}
-            <LanguageSwitcher compact />
+            <LanguageSwitcher />
             <ThemeToggle />
           </div>
         </header>
@@ -1123,9 +1123,11 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
             onRemove={(id) => void removeInboxItem(id)}
             onAddFiles={(files) => void handleAddFiles(files)}
           />
-          <div className="px-3 py-2 bg-[var(--color-surface)] border-b border-[var(--color-border)]">
+          <div className="px-3 py-1.5 bg-[var(--color-surface)] border-b border-[var(--color-border)]">
             <SegmentedControl<StudioTab>
               ariaLabel={t.studio.workspaceTitle}
+              size="sm"
+              fullWidth
               value={activeTab}
               onChange={handleSwitchTab}
               options={tabOptions}
@@ -1135,7 +1137,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
 
         {/* STAGE + RIGHT DOCK */}
         <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-          <main className="flex-1 flex min-w-0 min-h-0 stage-workspace pb-[calc(176px+env(safe-area-inset-bottom,0px))] lg:pb-0 relative">
+          <main className="flex-1 flex min-w-0 min-h-0 stage-workspace pb-[calc(168px+env(safe-area-inset-bottom,0px))] lg:pb-0 relative">
             {/* DESKTOP VERTICAL FILMSTRIP AS LEFT COLUMN INSIDE STAGE */}
             <div className="hidden lg:flex h-full shrink-0">
               <ImageStrip
@@ -1160,11 +1162,13 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                 <div
                   onPointerDown={handleSwipeStart}
                   onPointerUp={handleSwipeEnd}
-                  className="px-3 sm:px-5 pt-2.5 pb-2 flex flex-col gap-2 shrink-0 bg-[var(--color-bg)]/85 border-b border-[var(--color-border)]"
+                  className="px-3 sm:px-5 pt-2 pb-2 flex flex-col gap-1.5 lg:gap-2 shrink-0 bg-[var(--color-bg)]/85 border-b border-[var(--color-border)]"
                 >
                   <div
                     data-testid="sheet-tabs-bar"
-                    className="flex items-center gap-2 overflow-x-auto"
+                    className={`${
+                      project.sheets.length > 1 ? 'flex' : 'hidden lg:flex'
+                    } items-center gap-2 overflow-x-auto`}
                   >
                     <div role="tablist" aria-label={t.studio.tabSheet} className="flex items-center gap-1.5">
                       {project.sheets.map((sheet, index) => {
@@ -1230,22 +1234,24 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                   {/* Packing Action Bar & Live Paper Stats */}
                   <div
                     data-testid="sheet-packing-bar"
-                    className="flex items-center justify-between gap-2 overflow-x-auto sm:overflow-visible sm:flex-wrap"
+                    className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-1.5 lg:gap-2"
                   >
-                    <div className="flex items-center gap-1.5 shrink-0 sm:shrink sm:flex-wrap">
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        loading={isPacking}
-                        disabled={totalPlacementsCount === 0 || isPacking}
-                        onClick={() => void handleAutoArrange()}
-                        icon={<IconPack size={15} />}
-                        data-testid="auto-arrange-button"
-                      >
-                        {isPacking
-                          ? `${t.studio.packingInProgress}${packProgress !== null ? ` ${packProgress}%` : ''}`
-                          : t.studio.autoArrangeAction}
-                      </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="hidden lg:inline-flex">
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          loading={isPacking}
+                          disabled={totalPlacementsCount === 0 || isPacking}
+                          onClick={() => void handleAutoArrange()}
+                          icon={<IconPack size={15} />}
+                          data-testid="auto-arrange-button"
+                        >
+                          {isPacking
+                            ? `${t.studio.packingInProgress}${packProgress !== null ? ` ${packProgress}%` : ''}`
+                            : t.studio.autoArrangeAction}
+                        </Button>
+                      </span>
 
                       {isPacking && (
                         <Button
@@ -1261,11 +1267,43 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                         </Button>
                       )}
 
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={totalPlacementsCount === 0 || isPacking}
+                        onClick={() => void handleRearrangeEverything()}
+                        data-testid="rearrange-everything-button"
+                        className="flex-1 sm:flex-initial"
+                      >
+                        {t.studio.rearrangeEverythingAction}
+                      </Button>
+
+                      <button
+                        type="button"
+                        onClick={toggleStableMode}
+                        aria-pressed={project.stableMode}
+                        title={t.studio.stableModeHint}
+                        data-testid="stable-mode-toggle"
+                        className={`min-h-[44px] px-3 rounded-[14px] border text-xs font-semibold active:scale-[0.98] transition-[color,background-color,border-color,transform] cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-2 shrink-0 ${
+                          project.stableMode
+                            ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                            : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)]/80 hover:border-[var(--color-primary)]/50 hover:text-[var(--color-text)]'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`w-2 h-2 rounded-full ${
+                            project.stableMode ? 'bg-[var(--color-primary)]' : 'bg-[var(--color-border)]'
+                          }`}
+                        />
+                        <span>{t.studio.stableModeLabel}</span>
+                      </button>
+
                       <div
                         role="group"
                         aria-label={t.studio.packEffortLabel}
                         data-testid="pack-effort-selector"
-                        className="inline-flex items-center gap-0.5 p-0.5 rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] shrink-0"
+                        className="grid grid-cols-3 sm:inline-flex items-center gap-0.5 p-0.5 rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] w-full sm:w-auto shrink-0"
                       >
                         {(
                           [
@@ -1283,7 +1321,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                               onClick={() => setPackEffort(opt.id)}
                               aria-pressed={active}
                               data-testid={`pack-effort-${opt.id}`}
-                              className={`min-h-[44px] px-2.5 rounded-[10px] text-xs font-semibold active:scale-[0.97] transition-[color,background-color,transform] cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:pointer-events-none ${
+                              className={`min-h-[40px] lg:min-h-[44px] px-2.5 rounded-[10px] text-xs font-semibold active:scale-[0.97] transition-[color,background-color,transform] cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:pointer-events-none ${
                                 active
                                   ? 'bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
                                   : 'text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:bg-[var(--color-hover-bg)]'
@@ -1294,52 +1332,11 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                           );
                         })}
                       </div>
-
-                      <button
-                        type="button"
-                        onClick={toggleStableMode}
-                        aria-pressed={project.stableMode}
-                        title={t.studio.stableModeHint}
-                        data-testid="stable-mode-toggle"
-                        className={`min-h-[44px] px-3 rounded-[14px] border text-xs font-semibold active:scale-[0.98] transition-[color,background-color,border-color,transform] cursor-pointer whitespace-nowrap inline-flex items-center gap-2 shrink-0 ${
-                          project.stableMode
-                            ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
-                            : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)]/80 hover:border-[var(--color-primary)]/50 hover:text-[var(--color-text)]'
-                        }`}
-                      >
-                        <span
-                          aria-hidden="true"
-                          className={`w-2 h-2 rounded-full ${
-                            project.stableMode ? 'bg-[var(--color-primary)]' : 'bg-[var(--color-border)]'
-                          }`}
-                        />
-                        <span>{t.studio.stableModeLabel}</span>
-                      </button>
-
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={totalPlacementsCount === 0 || isPacking}
-                        onClick={() => void handleRearrangeEverything()}
-                        data-testid="rearrange-everything-button"
-                      >
-                        {t.studio.rearrangeEverythingAction}
-                      </Button>
-
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => setIsExportOpen(true)}
-                        data-testid="sheet-export-button"
-                        className="lg:hidden bg-[var(--color-slate)] hover:bg-[var(--color-slate-hover)] text-[var(--color-on-slate)] border-transparent"
-                      >
-                        {t.studio.dockExportAction}
-                      </Button>
                     </div>
 
                     <div
                       data-testid="paper-stats-badge"
-                      className="min-h-[44px] px-3 rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] inline-flex items-center gap-2.5 text-xs font-semibold tabular-nums whitespace-nowrap shrink-0"
+                      className="hidden lg:inline-flex min-h-[44px] px-3 rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] items-center gap-2.5 text-xs font-semibold tabular-nums whitespace-nowrap shrink-0"
                     >
                       <span className="text-[var(--color-text)]">
                         {t.studio.paperUsedLabel}:{' '}
@@ -1368,17 +1365,17 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                   <div
                     onPointerDown={handleSwipeStart}
                     onPointerUp={handleSwipeEnd}
-                    className="flex-1 min-h-0 p-4 sm:p-6 pb-4 sm:pb-6 flex items-center justify-center overflow-auto"
+                    className="flex-1 min-h-0 p-3 sm:p-6 flex flex-col items-center overflow-auto"
                   >
                     {selectedItem ? (
                       <div
                         data-testid="cutout-stage-preview"
                         data-cutout-done={selectedSticker ? 'true' : 'false'}
-                        className="w-full max-w-2xl flex flex-col items-center gap-3.5"
+                        className="w-full max-w-2xl my-auto flex flex-col items-center gap-2.5 sm:gap-3.5"
                       >
                         <div
                           ref={cutoutPreviewBoxRef}
-                          className="w-full max-h-[46vh] min-h-[200px] rounded-[20px] border border-[var(--color-border)] cutout-checkerboard p-4 flex items-center justify-center shadow-[var(--shadow-subtle)] overflow-hidden relative"
+                          className="w-full h-[196px] sm:h-auto sm:max-h-[44vh] sm:min-h-[220px] rounded-[20px] border border-[var(--color-border)] cutout-checkerboard p-3 sm:p-4 flex items-center justify-center shadow-[var(--shadow-subtle)] overflow-hidden relative"
                         >
                           <CutoutStageImage
                             inboxId={selectedItem.id}
@@ -1448,76 +1445,90 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
 
                         <div
                           data-testid="cutout-stage-actions"
-                          className="w-full flex flex-wrap items-center justify-center gap-2"
+                          className="w-full max-w-lg flex flex-col gap-2"
                         >
-                          <Button
-                            variant="primary"
-                            loading={activeCutoutJob?.status === 'running'}
-                            disabled={
-                              selectedItem.state === 'processing' ||
-                              selectedItem.state === 'error' ||
-                              activeCutoutJob?.status === 'running'
-                            }
-                            onClick={() => void handleRemoveBackground()}
-                            icon={<IconScissors size={16} />}
-                            data-testid="cutout-remove-bg-button"
-                          >
-                            {selectedSticker
-                              ? t.studio.rerunCutoutAction
-                              : t.studio.removeBackgroundAction}
-                          </Button>
+                          <div className="grid grid-cols-2 gap-2">
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              fullWidth
+                              loading={activeCutoutJob?.status === 'running'}
+                              disabled={
+                                selectedItem.state === 'processing' ||
+                                selectedItem.state === 'error' ||
+                                activeCutoutJob?.status === 'running'
+                              }
+                              onClick={() => void handleRemoveBackground()}
+                              icon={<IconScissors size={15} />}
+                              data-testid="cutout-remove-bg-button"
+                            >
+                              {selectedSticker
+                                ? t.studio.rerunCutoutAction
+                                : t.studio.removeBackgroundAction}
+                            </Button>
 
-                          <Button
-                            variant="secondary"
-                            disabled={
-                              selectedItem.state === 'processing' ||
-                              selectedItem.state === 'error'
-                            }
-                            onClick={handleSendSelectedToSheet}
-                            data-testid="cutout-send-to-sheet-button"
-                          >
-                            {t.studio.sendToSheetAction}
-                          </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              fullWidth
+                              disabled={
+                                selectedItem.state === 'processing' ||
+                                selectedItem.state === 'error'
+                              }
+                              onClick={handleSendSelectedToSheet}
+                              data-testid="cutout-send-to-sheet-button"
+                            >
+                              {t.studio.sendToSheetAction}
+                            </Button>
+                          </div>
 
-                          <Button
-                            variant="secondary"
-                            disabled={
-                              selectedItem.state === 'processing' ||
-                              selectedItem.state === 'error'
-                            }
-                            onClick={handleSendAndNext}
-                            data-testid="cutout-send-and-next-button"
-                          >
-                            {inboxItems.length > 1
-                              ? t.studio.sendAndNextAction
-                              : t.studio.sendToSheetAction}
-                          </Button>
+                          <div className="grid grid-cols-2 gap-2">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              fullWidth
+                              disabled={
+                                selectedItem.state === 'processing' ||
+                                selectedItem.state === 'error' ||
+                                activeCutoutJob?.status === 'running'
+                              }
+                              onClick={() => setLabInboxId(selectedItem.id)}
+                              icon={<IconWand size={15} className="text-[var(--color-primary)]" />}
+                              data-testid="cutout-stage-open-lab-button"
+                              className="border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] text-[var(--color-primary)]"
+                            >
+                              {t.studio.openCutoutLabAction}
+                            </Button>
 
-                          <Button
-                            variant="secondary"
-                            disabled={
-                              selectedItem.state === 'processing' ||
-                              selectedItem.state === 'error' ||
-                              activeCutoutJob?.status === 'running'
-                            }
-                            onClick={() => setLabInboxId(selectedItem.id)}
-                            icon={<IconWand size={16} className="text-[var(--color-primary)]" />}
-                            data-testid="cutout-stage-open-lab-button"
-                            className="border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] text-[var(--color-primary)]"
-                          >
-                            {t.studio.openCutoutLabAction}
-                          </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              fullWidth
+                              disabled={!selectedSticker || activeCutoutJob?.status === 'running'}
+                              onClick={() => void handleDownloadCutoutPng()}
+                              icon={<IconDownload size={15} />}
+                              data-testid="cutout-download-png-button"
+                              className="bg-[var(--color-slate)] hover:bg-[var(--color-slate-hover)] text-[var(--color-on-slate)] border-transparent"
+                            >
+                              {t.studio.downloadPngAction}
+                            </Button>
+                          </div>
 
-                          <Button
-                            variant="secondary"
-                            disabled={!selectedSticker || activeCutoutJob?.status === 'running'}
-                            onClick={() => void handleDownloadCutoutPng()}
-                            icon={<IconDownload size={16} />}
-                            data-testid="cutout-download-png-button"
-                            className="bg-[var(--color-slate)] hover:bg-[var(--color-slate-hover)] text-[var(--color-on-slate)] border-transparent"
-                          >
-                            {t.studio.downloadPngAction}
-                          </Button>
+                          {inboxItems.length > 1 && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              fullWidth
+                              disabled={
+                                selectedItem.state === 'processing' ||
+                                selectedItem.state === 'error'
+                              }
+                              onClick={handleSendAndNext}
+                              data-testid="cutout-send-and-next-button"
+                            >
+                              {t.studio.sendAndNextAction}
+                            </Button>
+                          )}
                         </div>
 
                         <div className="flex flex-col sm:flex-row flex-wrap items-center justify-center gap-1 sm:gap-2 text-xs text-[var(--color-text-muted)] text-center">
@@ -1566,89 +1577,89 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                 ) : (
                   activeSheet && (
                     <div className="flex-1 min-h-0 flex flex-col relative pb-0">
-                      <SheetCanvas
-                        sheet={activeSheet}
-                        inboxItems={inboxItems}
-                        stickers={stickers}
-                        selectedPlacementId={selectedPlacementId}
-                        highlightedPocket={hoveredChipPocket}
-                        hasTopOverlay={freeSpaceChips.length > 0 || markUsedAreaMode}
-                        markUsedAreaMode={markUsedAreaMode}
-                        onSelectPlacement={selectPlacement}
-                        onUpdatePlacement={updatePlacement}
-                        onEnlargeEnd={(id) => void fitOrRepackAfterEnlarge(id, packCallbacks)}
-                        onDoubleTapPlacement={(inboxId) => setLabInboxId(inboxId)}
-                        onAddUsedArea={addUsedArea}
-                        onRemoveUsedArea={removeUsedArea}
-                      />
-
-                      {markUsedAreaMode && (
-                        <div
-                          data-testid="mark-used-area-banner"
-                          className="pointer-events-none absolute inset-x-3 top-2 lg:top-8 z-20 flex justify-center"
-                        >
-                          <div className="pointer-events-auto rounded-[14px] border border-[var(--color-warn-border)] bg-[var(--color-warn-soft)] frosted-panel px-3.5 py-2 shadow-[var(--shadow-subtle)] flex items-center gap-2.5 text-xs font-semibold text-[var(--color-text)]">
-                            <span>{t.studio.markUsedAreaHint}</span>
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              onClick={() => setMarkUsedAreaMode(false)}
-                              data-testid="mark-used-area-done"
-                            >
-                              {t.studio.stopMarkingUsedAction}
-                            </Button>
-                          </div>
-                        </div>
-                      )}
-
                       {!markUsedAreaMode && freeSpaceChips.length > 0 && (
                         <div
                           data-testid="free-space-chips"
-                          className="pointer-events-none absolute inset-x-2.5 sm:inset-x-4 top-2 lg:top-8 z-10 flex justify-center"
+                          className="shrink-0 px-3 sm:px-5 py-1.5 bg-[var(--color-bg)]/80 border-b border-[var(--color-border)] flex items-center gap-1.5 overflow-x-auto"
                         >
-                          <div className="pointer-events-auto max-w-full overflow-x-auto flex items-center gap-1.5 p-1 rounded-[14px] frosted-panel border border-[var(--color-border)] shadow-[var(--shadow-subtle)]">
-                            {freeSpaceChips.map((chip, idx) => {
-                              const chipLabel = t.studio.addStickerHereChip
-                                .replace('{name}', chip.stickerName)
-                                .replace('{cm}', chip.maxEdgeCm.toFixed(1));
-                              return (
-                                <button
-                                  key={chip.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setHoveredChipPocket(null);
-                                    placeFreeSpaceSuggestion(chip);
-                                    showToast(t.system.addedToSheetNotice, 'success');
-                                  }}
-                                  onMouseEnter={() =>
-                                    setHoveredChipPocket({
-                                      xMm: chip.pocketXMm,
-                                      yMm: chip.pocketYMm,
-                                      widthMm: chip.pocketWidthMm,
-                                      heightMm: chip.pocketHeightMm,
-                                    })
-                                  }
-                                  onMouseLeave={() => setHoveredChipPocket(null)}
-                                  onFocus={() =>
-                                    setHoveredChipPocket({
-                                      xMm: chip.pocketXMm,
-                                      yMm: chip.pocketYMm,
-                                      widthMm: chip.pocketWidthMm,
-                                      heightMm: chip.pocketHeightMm,
-                                    })
-                                  }
-                                  onBlur={() => setHoveredChipPocket(null)}
-                                  data-testid={`free-space-chip-${idx}`}
-                                  className="min-h-[44px] px-3 rounded-[10px] border border-[var(--color-primary)]/35 bg-[var(--color-surface)] hover:bg-[var(--color-accent-soft)] active:scale-[0.98] text-xs font-semibold text-[var(--color-primary)] transition-[background-color,transform] cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
-                                >
-                                  <IconPlus size={14} />
-                                  <span>{chipLabel}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
+                          {freeSpaceChips.map((chip, idx) => {
+                            const chipLabel = t.studio.addStickerHereChip
+                              .replace('{name}', chip.stickerName)
+                              .replace('{cm}', chip.maxEdgeCm.toFixed(1));
+                            return (
+                              <button
+                                key={chip.id}
+                                type="button"
+                                onClick={() => {
+                                  setHoveredChipPocket(null);
+                                  placeFreeSpaceSuggestion(chip);
+                                  showToast(t.system.addedToSheetNotice, 'success');
+                                }}
+                                onMouseEnter={() =>
+                                  setHoveredChipPocket({
+                                    xMm: chip.pocketXMm,
+                                    yMm: chip.pocketYMm,
+                                    widthMm: chip.pocketWidthMm,
+                                    heightMm: chip.pocketHeightMm,
+                                  })
+                                }
+                                onMouseLeave={() => setHoveredChipPocket(null)}
+                                onFocus={() =>
+                                  setHoveredChipPocket({
+                                    xMm: chip.pocketXMm,
+                                    yMm: chip.pocketYMm,
+                                    widthMm: chip.pocketWidthMm,
+                                    heightMm: chip.pocketHeightMm,
+                                  })
+                                }
+                                onBlur={() => setHoveredChipPocket(null)}
+                                data-testid={`free-space-chip-${idx}`}
+                                className="min-h-[38px] lg:min-h-[40px] px-3 rounded-[10px] border border-[var(--color-primary)]/35 bg-[var(--color-surface)] hover:bg-[var(--color-accent-soft)] active:scale-[0.98] text-xs font-semibold text-[var(--color-primary)] transition-[background-color,transform] cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+                              >
+                                <IconPlus size={14} />
+                                <span>{chipLabel}</span>
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
+
+                      <div className="flex-1 min-h-0 flex flex-col relative">
+                        <SheetCanvas
+                          sheet={activeSheet}
+                          inboxItems={inboxItems}
+                          stickers={stickers}
+                          selectedPlacementId={selectedPlacementId}
+                          highlightedPocket={hoveredChipPocket}
+                          hasTopOverlay={markUsedAreaMode}
+                          markUsedAreaMode={markUsedAreaMode}
+                          onSelectPlacement={selectPlacement}
+                          onUpdatePlacement={updatePlacement}
+                          onEnlargeEnd={(id) => void fitOrRepackAfterEnlarge(id, packCallbacks)}
+                          onDoubleTapPlacement={(inboxId) => setLabInboxId(inboxId)}
+                          onAddUsedArea={addUsedArea}
+                          onRemoveUsedArea={removeUsedArea}
+                        />
+
+                        {markUsedAreaMode && (
+                          <div
+                            data-testid="mark-used-area-banner"
+                            className="pointer-events-none absolute inset-x-3 top-2 lg:top-8 z-20 flex justify-center"
+                          >
+                            <div className="pointer-events-auto rounded-[14px] border border-[var(--color-warn-border)] bg-[var(--color-warn-soft)] frosted-panel px-3.5 py-2 shadow-[var(--shadow-subtle)] flex items-center gap-2.5 text-xs font-semibold text-[var(--color-text)]">
+                              <span>{t.studio.markUsedAreaHint}</span>
+                              <Button
+                                variant="danger"
+                                size="sm"
+                                onClick={() => setMarkUsedAreaMode(false)}
+                                data-testid="mark-used-area-done"
+                              >
+                                {t.studio.stopMarkingUsedAction}
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
 
                       {activeSheet.placements.length === 0 && (
                         <div className="pointer-events-none absolute inset-x-4 top-4 lg:top-10 flex justify-center">
@@ -1678,7 +1689,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
 
           {/* PHONE CONTEXTUAL PRIMARY ACTION BAR ABOVE FLOATING DOCK */}
           <div
-            style={{ bottom: 'calc(124px + env(safe-area-inset-bottom, 0px))' }}
+            style={{ bottom: 'calc(112px + env(safe-area-inset-bottom, 0px))' }}
             className="lg:hidden fixed inset-x-4 z-20 flex justify-center pointer-events-none"
           >
             <div className="pointer-events-auto shadow-[var(--shadow-elevated)] rounded-[14px]">
@@ -1806,6 +1817,12 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
           >
             {ui.settingsTitle}
           </Button>
+          <div className="pt-2.5 mt-1 border-t border-[var(--color-border)] flex flex-col gap-1.5">
+            <span className="text-xs font-semibold text-[var(--color-text-muted)]">
+              {t.nav.languageLabel}
+            </span>
+            <LanguageSwitcher fullWidth />
+          </div>
         </div>
       </ModalShell>
 
