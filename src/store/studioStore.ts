@@ -1,0 +1,2253 @@
+import { create } from 'zustand';
+import {
+  deleteInboxItem,
+  getOrCreateProject,
+  listInboxByProject,
+  listStickersByProject,
+  putInboxItem,
+  putSticker,
+  replaceProjectSnapshot,
+  saveProject,
+} from '../db/database';
+import {
+  DEFAULT_PROJECT_ID,
+  createDebouncedTask,
+  createDefaultProject,
+  createDefaultSheet,
+  resolveNextSelectionAfterRemoval,
+  type CutoutShapeMaskId,
+  type InboxRecord,
+  type ProjectRecord,
+  type SheetPageRecord,
+  type SheetStickerPlacement,
+  type StickerRecord,
+  type UsedSheetAreaRect,
+} from '../db/models';
+import type { SupportedLocale } from '../config';
+import type { StudioIntent, StudioTab } from '../i18n/types';
+import { createWorkspaceBackupZipBlob, restoreWorkspaceFromBackupZip } from '../utils/backupZip';
+import { runBgRemovalInWorker } from '../utils/bgRemoveClient';
+import { filterValidImageFiles, processImageFile } from '../utils/imageIngest';
+import {
+  PackCancelledError,
+  computeContourCollisions,
+  growPlacementToFill,
+  scaleAllPlacementsToFillSheet,
+  type ContourMaskInput,
+  type ContourPackItemInput,
+  type PackEffortLevel,
+} from '../utils/contourPacker';
+import { triggerBlobDownload } from '../utils/exportPipeline';
+import type { FreeSpaceChipSuggestion } from '../utils/freeSpaceAnalyzer';
+import { buildLeftoverPresetFromSheet } from '../utils/leftoverPaper';
+import type { SheetObstacleMm } from '../utils/packer';
+import { startPackInWorker, type PackWorkerJobHandle } from '../utils/packerClient';
+import { applyShapeMaskToBlob } from '../utils/shapeMasks';
+import {
+  buildStarterTemplateWorkspace,
+  type StarterTemplateId,
+} from '../utils/starterTemplates';
+import {
+  DEFAULT_CUTOUT_WHITE_BORDER_MM,
+  extractContourMaskFromBlob,
+  invalidateStickerRenderCaches,
+  resolveDefaultWhiteBorderMm,
+  resolveStickerSourceBlob,
+} from '../utils/stickerRenderCache';
+import type { RenderedLabelAsset } from '../utils/textLabelGenerator';
+import type { CutoutEngineId } from '../workers/bgRemove.worker';
+import {
+  MIN_STICKER_MM,
+  computeDefaultStickerSizeMm,
+  doesPlacementFitCleanly,
+  findNextFreePlacementMm,
+  getPageDimensionsMm,
+  normalizeAngleDeg,
+  tryFindFreePlacementMm,
+  type PageOrientation,
+  type PaperSizeId,
+  type RectMm,
+} from '../utils/sheetGeometry';
+
+interface SheetSetupPatch {
+  readonly paperSize?: PaperSizeId;
+  readonly orientation?: PageOrientation;
+  readonly marginMm?: number;
+  readonly gapMm?: number;
+  readonly cutGuides?: boolean;
+}
+
+interface PackActionOptions {
+  readonly sheetPrefix?: string;
+  readonly onRepacked?: () => void;
+}
+
+export interface CutoutJobState {
+  readonly status: 'running' | 'error';
+  readonly stage: 'downloading' | 'processing';
+  readonly progress: number | null;
+  readonly engine?: CutoutEngineId;
+  readonly errorMessage?: string;
+}
+
+interface StudioStoreState {
+  readonly project: ProjectRecord;
+  readonly inboxItems: readonly InboxRecord[];
+  readonly stickers: readonly StickerRecord[];
+  readonly cutoutJobs: Readonly<Record<string, CutoutJobState>>;
+  readonly selectedInboxId: string | null;
+  readonly selectedPlacementId: string | null;
+  readonly activeTab: StudioTab;
+  readonly activeIntent: StudioIntent;
+  readonly isHydrating: boolean;
+  readonly isHydrated: boolean;
+  readonly isPacking: boolean;
+  readonly packProgress: number | null;
+  readonly storageError: string | null;
+
+  readonly hydrate: () => Promise<void>;
+  readonly setActiveTab: (tab: StudioTab) => void;
+  readonly setActiveIntent: (intent: StudioIntent, tabOverride?: StudioTab) => void;
+  readonly selectInboxItem: (id: string, switchToCutout?: boolean) => void;
+  readonly ingestFiles: (
+    files: FileList | readonly File[],
+    options?: { readonly onError?: (message: string) => void },
+  ) => Promise<number>;
+  readonly removeInboxItem: (id: string) => Promise<void>;
+  readonly flushAutosave: () => Promise<void>;
+
+  // Background removal actions (Phase 5)
+  readonly runBackgroundRemoval: (
+    inboxId: string,
+    options?: {
+      readonly onSuccess?: (engine: CutoutEngineId) => void;
+      readonly onError?: (message: string) => void;
+    },
+  ) => Promise<boolean>;
+  readonly sendCutoutAndNext: (
+    inboxId: string,
+    options?: PackActionOptions,
+  ) => { readonly added: boolean; readonly nextInboxId: string | null };
+
+  // Multi-sheet & page setup actions
+  readonly setActiveSheet: (sheetId: string) => void;
+  readonly createSheet: (namePrefix?: string) => void;
+  readonly deleteSheet: (sheetId: string) => void;
+  readonly updateActiveSheetSetup: (patch: SheetSetupPatch) => void;
+
+  // Sheet sticker placement actions
+  readonly addInboxItemToSheet: (
+    inboxId: string,
+    options?: { readonly switchToSheet?: boolean } & PackActionOptions,
+  ) => void;
+  readonly addAllReadyToSheet: (options?: PackActionOptions) => void;
+  readonly selectPlacement: (placementId: string | null) => void;
+  readonly updatePlacement: (
+    placementId: string,
+    patch: Partial<Omit<SheetStickerPlacement, 'id' | 'inboxId'>>,
+  ) => void;
+  readonly rotatePlacement: (placementId: string, deltaDeg: number) => void;
+  readonly duplicatePlacement: (placementId: string, options?: PackActionOptions) => void;
+  readonly deletePlacement: (placementId: string) => void;
+  readonly toggleLockPlacement: (placementId: string) => void;
+  readonly toggleLockOrientation: (placementId: string) => void;
+  readonly setStickerCopies: (
+    inboxId: string,
+    targetCount: number,
+    options?: PackActionOptions,
+  ) => void;
+
+  // Packing & Stable mode actions (Phase 4 & Phase 7)
+  readonly toggleStableMode: () => void;
+  readonly setPackEffort: (effort: PackEffortLevel) => void;
+  readonly cancelPacking: () => void;
+  readonly toggleSheetCutGuides: () => void;
+  readonly setCutoutWhiteBorder: (inboxId: string, borderMm: number) => Promise<void>;
+  readonly placeFreeSpaceSuggestion: (suggestion: FreeSpaceChipSuggestion) => void;
+  readonly growSelectedToFill: (placementId: string) => Promise<boolean>;
+  readonly scaleAllToFillSheet: (options?: PackActionOptions) => Promise<number>;
+  readonly autoArrange: (options?: PackActionOptions) => Promise<boolean>;
+  readonly rearrangeEverything: (options?: PackActionOptions) => Promise<boolean>;
+  readonly fitOrRepackAfterEnlarge: (
+    placementId: string,
+    options?: PackActionOptions,
+  ) => Promise<'in_place' | 'moved_self' | 'repacked'>;
+
+  // Phase 8 & Phase 9 actions
+  readonly applyPrecisionCutoutResult: (params: {
+    readonly inboxId: string;
+    readonly cutoutBlob: Blob;
+    readonly thumbnailBlob: Blob;
+    readonly width: number;
+    readonly height: number;
+  }) => Promise<void>;
+  readonly applyShapeMaskToInbox: (
+    inboxId: string,
+    shapeMask: CutoutShapeMaskId,
+  ) => Promise<void>;
+  readonly addUsedArea: (rect: Omit<UsedSheetAreaRect, 'id'>) => void;
+  readonly removeUsedArea: (areaId: string) => void;
+  readonly clearUsedAreas: () => void;
+  readonly saveRemainingPaperPreset: (presetName: string) => void;
+  readonly applyLeftoverPreset: (presetId: string) => void;
+  readonly deleteLeftoverPreset: (presetId: string) => void;
+  readonly addGeneratedLabels: (params: {
+    readonly assets: readonly RenderedLabelAsset[];
+    readonly addToSheet: boolean;
+    readonly sheetPrefix?: string;
+  }) => Promise<number>;
+  readonly applyStarterTemplate: (params: {
+    readonly templateId: StarterTemplateId;
+    readonly lang: SupportedLocale;
+  }) => Promise<void>;
+  readonly exportBackupZip: () => Promise<void>;
+  readonly importBackupZip: (file: File) => Promise<void>;
+}
+
+let activePackHandle: PackWorkerJobHandle | null = null;
+
+function usedAreasToRects(usedAreas: readonly UsedSheetAreaRect[] | undefined): RectMm[] {
+  if (!usedAreas || usedAreas.length === 0) return [];
+  return usedAreas.map((u) => ({
+    xMm: u.xMm,
+    yMm: u.yMm,
+    widthMm: u.widthMm,
+    heightMm: u.heightMm,
+    rotationDeg: 0,
+  }));
+}
+
+function sheetObstaclesByPage(
+  sheets: readonly SheetPageRecord[],
+): Record<number, readonly SheetObstacleMm[]> {
+  const map: Record<number, readonly SheetObstacleMm[]> = {};
+  for (let i = 0; i < sheets.length; i += 1) {
+    const areas = sheets[i].usedAreas;
+    if (areas && areas.length > 0) {
+      map[i] = areas;
+    }
+  }
+  return map;
+}
+
+async function createThumbFromBlob(blob: Blob): Promise<Blob> {
+  if (typeof createImageBitmap === 'undefined' || typeof document === 'undefined') {
+    return blob;
+  }
+  const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+  try {
+    const scale = Math.min(1, 256 / Math.max(1, bmp.width, bmp.height));
+    const tw = Math.max(16, Math.round(bmp.width * scale));
+    const th = Math.max(16, Math.round(bmp.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return blob;
+    ctx.drawImage(bmp, 0, 0, tw, th);
+    return await new Promise<Blob>((resolve) => {
+      canvas.toBlob((b) => resolve(b ?? blob), 'image/png');
+    });
+  } finally {
+    bmp.close();
+  }
+}
+
+async function collectMasksForInboxIds(
+  inboxIds: readonly string[],
+  inboxItems: readonly InboxRecord[],
+  stickers: readonly StickerRecord[],
+): Promise<Map<string, ContourMaskInput>> {
+  const uniqueIds = Array.from(new Set(inboxIds));
+  const inboxMap = new Map(inboxItems.map((i) => [i.id, i]));
+  const stickerMap = new Map(stickers.map((s) => [s.inboxId, s]));
+  const result = new Map<string, ContourMaskInput>();
+
+  await Promise.all(
+    uniqueIds.map(async (id) => {
+      const blob = resolveStickerSourceBlob(inboxMap.get(id), stickerMap.get(id));
+      if (!blob) return;
+      try {
+        const mask = await extractContourMaskFromBlob(blob, 140);
+        result.set(id, mask);
+      } catch {
+        // Fallback to bounding-box rect if bitmap decode fails
+      }
+    }),
+  );
+
+  return result;
+}
+
+function createId(prefix: string = 'id'): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+let getStoreState: (() => StudioStoreState) | null = null;
+
+const autosaveController = createDebouncedTask(async () => {
+  if (!getStoreState) return;
+  const state = getStoreState();
+  if (!state.isHydrated) return;
+
+  const activeSheet =
+    state.project.sheets.find((s) => s.id === state.project.activeSheetId) ?? state.project.sheets[0];
+  const dims = getPageDimensionsMm(activeSheet.paperSize, activeSheet.orientation);
+
+  const updatedProject: ProjectRecord = {
+    ...state.project,
+    activeInboxId: state.selectedInboxId,
+    activeTab: state.activeTab,
+    sheetSettings: {
+      paperFormat: activeSheet.paperSize,
+      pageWidthMm: dims.widthMm,
+      pageHeightMm: dims.heightMm,
+      marginMm: activeSheet.marginMm,
+      gapMm: activeSheet.gapMm,
+    },
+    updatedAt: Date.now(),
+  };
+
+  try {
+    await saveProject(updatedProject);
+  } catch (err) {
+    console.error('Autosave failed:', err);
+  }
+}, 400);
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  const queue = [...items];
+  const workers = Array.from({ length: Math.min(limit, queue.length) }, async () => {
+    while (queue.length > 0) {
+      const next = queue.shift();
+      if (next !== undefined) {
+        await worker(next);
+      }
+    }
+  });
+  await Promise.all(workers);
+}
+
+function mapActiveSheet(
+  project: ProjectRecord,
+  updater: (sheet: SheetPageRecord) => SheetPageRecord,
+): ProjectRecord {
+  return {
+    ...project,
+    sheets: project.sheets.map((sheet) =>
+      sheet.id === project.activeSheetId ? updater(sheet) : sheet,
+    ),
+    updatedAt: Date.now(),
+  };
+}
+
+export const useStudioStore = create<StudioStoreState>((set, get) => {
+  getStoreState = get;
+
+  return {
+    project: createDefaultProject(),
+    inboxItems: [],
+    stickers: [],
+    cutoutJobs: {},
+    selectedInboxId: null,
+    selectedPlacementId: null,
+    activeTab: 'cutout',
+    activeIntent: 'cutout',
+    isHydrating: false,
+    isHydrated: false,
+    isPacking: false,
+    packProgress: null,
+    storageError: null,
+
+    hydrate: async () => {
+      if (get().isHydrating || get().isHydrated) return;
+      set({ isHydrating: true, storageError: null });
+
+      try {
+        const [project, inboxItems, stickers] = await Promise.all([
+          getOrCreateProject(DEFAULT_PROJECT_ID),
+          listInboxByProject(DEFAULT_PROJECT_ID),
+          listStickersByProject(DEFAULT_PROJECT_ID),
+        ]);
+
+        const validSelection =
+          project.activeInboxId && inboxItems.some((item) => item.id === project.activeInboxId)
+            ? project.activeInboxId
+            : inboxItems[0]?.id ?? null;
+
+        const activeSheet =
+          project.sheets.find((s) => s.id === project.activeSheetId) ?? project.sheets[0];
+
+        set({
+          project,
+          inboxItems,
+          stickers,
+          selectedInboxId: validSelection,
+          selectedPlacementId: activeSheet?.placements[0]?.id ?? null,
+          activeTab: project.activeTab,
+          isHydrating: false,
+          isHydrated: true,
+        });
+
+        const pendingItems = inboxItems.filter((item) => item.state === 'processing');
+        if (pendingItems.length > 0) {
+          void runWithConcurrency(pendingItems, 2, async (item) => {
+            try {
+              const processed = await processImageFile(item.id, item.originalBlob);
+              const updated: InboxRecord = {
+                ...item,
+                orientedBlob: processed.orientedBlob,
+                thumbnailBlob: processed.thumbnailBlob,
+                width: processed.width,
+                height: processed.height,
+                exifOrientation: processed.exifOrientation,
+                state: 'ready',
+                updatedAt: Date.now(),
+              };
+              await putInboxItem(updated);
+              set((state) => ({
+                inboxItems: state.inboxItems.map((entry) =>
+                  entry.id === updated.id ? updated : entry,
+                ),
+              }));
+            } catch (err) {
+              const failed: InboxRecord = {
+                ...item,
+                state: 'error',
+                errorMessage: err instanceof Error ? err.message : 'Processing failed',
+                updatedAt: Date.now(),
+              };
+              await putInboxItem(failed);
+              set((state) => ({
+                inboxItems: state.inboxItems.map((entry) =>
+                  entry.id === failed.id ? failed : entry,
+                ),
+              }));
+            }
+          });
+        }
+      } catch (err) {
+        console.error('Failed to hydrate IndexedDB state:', err);
+        set({
+          isHydrating: false,
+          isHydrated: true,
+          storageError: err instanceof Error ? err.message : 'IndexedDB unavailable',
+        });
+      }
+    },
+
+    setActiveTab: (tab) => {
+      set({ activeTab: tab });
+      autosaveController.schedule();
+    },
+
+    setActiveIntent: (intent, tabOverride) => {
+      set((state) => ({
+        activeIntent: intent,
+        activeTab: tabOverride ?? state.activeTab,
+      }));
+      if (tabOverride) {
+        autosaveController.schedule();
+      }
+    },
+
+    selectInboxItem: (id, switchToCutout = true) => {
+      set((state) => ({
+        selectedInboxId: id,
+        activeTab: switchToCutout ? 'cutout' : state.activeTab,
+      }));
+      autosaveController.schedule();
+    },
+
+    ingestFiles: async (rawFiles, options) => {
+      const files = filterValidImageFiles(rawFiles);
+      if (files.length === 0) return 0;
+
+      if (!get().isHydrated) {
+        await get().hydrate();
+      }
+
+      const now = Date.now();
+      const projectId = get().project.id;
+
+      const createdRecords: InboxRecord[] = files.map((file, idx) => ({
+        id: createId('img'),
+        projectId,
+        name: file.name || `photo-${now + idx}.jpg`,
+        mimeType: file.type || 'image/jpeg',
+        sizeBytes: file.size,
+        originalBlob: file,
+        orientedBlob: null,
+        thumbnailBlob: null,
+        width: 0,
+        height: 0,
+        exifOrientation: 1,
+        state: 'processing',
+        createdAt: now + idx,
+        updatedAt: now + idx,
+      }));
+
+      try {
+        await Promise.all(createdRecords.map((record) => putInboxItem(record)));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Could not save images locally';
+        options?.onError?.(msg);
+      }
+
+      set((state) => ({
+        inboxItems: [...state.inboxItems, ...createdRecords],
+        selectedInboxId: state.selectedInboxId ?? createdRecords[0]?.id ?? null,
+      }));
+      autosaveController.schedule();
+
+      await runWithConcurrency(createdRecords, 2, async (record) => {
+        try {
+          const processed = await processImageFile(record.id, record.originalBlob);
+          const latestEntry = get().inboxItems.find((entry) => entry.id === record.id);
+          const updated: InboxRecord = {
+            ...(latestEntry ?? record),
+            orientedBlob: processed.orientedBlob,
+            thumbnailBlob: processed.thumbnailBlob,
+            width: processed.width,
+            height: processed.height,
+            exifOrientation: processed.exifOrientation,
+            state: 'ready',
+            updatedAt: Date.now(),
+          };
+          await putInboxItem(updated).catch(() => undefined);
+          set((state) => ({
+            inboxItems: state.inboxItems.map((entry) =>
+              entry.id === updated.id
+                ? { ...updated, whiteBorderMm: entry.whiteBorderMm ?? updated.whiteBorderMm }
+                : entry,
+            ),
+          }));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : 'Unsupported image file';
+          const failed: InboxRecord = {
+            ...record,
+            state: 'error',
+            errorMessage: message,
+            updatedAt: Date.now(),
+          };
+          await putInboxItem(failed).catch(() => undefined);
+          set((state) => ({
+            inboxItems: state.inboxItems.map((entry) =>
+              entry.id === failed.id ? failed : entry,
+            ),
+          }));
+          options?.onError?.(message);
+        }
+      });
+
+      return createdRecords.length;
+    },
+
+    removeInboxItem: async (id) => {
+      const currentItems = get().inboxItems;
+      const nextSelected = resolveNextSelectionAfterRemoval(
+        currentItems,
+        id,
+        get().selectedInboxId,
+      );
+
+      set((state) => {
+        const cleanedSheets = state.project.sheets.map((sheet) => ({
+          ...sheet,
+          placements: sheet.placements.filter((p) => p.inboxId !== id),
+        }));
+        const activeSheet =
+          cleanedSheets.find((s) => s.id === state.project.activeSheetId) ?? cleanedSheets[0];
+        const stillSelectedPlacement = activeSheet?.placements.some(
+          (p) => p.id === state.selectedPlacementId,
+        )
+          ? state.selectedPlacementId
+          : activeSheet?.placements[0]?.id ?? null;
+
+        const nextCutoutJobs = { ...state.cutoutJobs };
+        delete nextCutoutJobs[id];
+
+        return {
+          inboxItems: currentItems.filter((item) => item.id !== id),
+          stickers: state.stickers.filter((s) => s.inboxId !== id),
+          cutoutJobs: nextCutoutJobs,
+          selectedInboxId: nextSelected,
+          selectedPlacementId: stillSelectedPlacement,
+          project: {
+            ...state.project,
+            packStats: undefined,
+            sheets: cleanedSheets,
+            updatedAt: Date.now(),
+          },
+        };
+      });
+      autosaveController.schedule();
+
+      try {
+        await deleteInboxItem(id);
+      } catch (err) {
+        console.error('Failed to delete inbox item:', err);
+      }
+    },
+
+    flushAutosave: async () => {
+      await autosaveController.flush();
+    },
+
+    runBackgroundRemoval: async (inboxId, options) => {
+      const state = get();
+      const inbox = state.inboxItems.find((item) => item.id === inboxId);
+      if (!inbox || inbox.state === 'processing' || inbox.state === 'error') {
+        return false;
+      }
+      if (state.cutoutJobs[inboxId]?.status === 'running') {
+        return false;
+      }
+
+      const sourceBlob = inbox.orientedBlob ?? inbox.originalBlob;
+
+      set((prev) => ({
+        cutoutJobs: {
+          ...prev.cutoutJobs,
+          [inboxId]: {
+            status: 'running',
+            stage: 'downloading',
+            progress: 0,
+            engine: 'transformers-rmbg-1.4',
+          },
+        },
+      }));
+
+      try {
+        const result = await runBgRemovalInWorker(sourceBlob, {
+          onProgress: (ev) => {
+            set((prev) => {
+              const existing = prev.cutoutJobs[inboxId];
+              if (
+                existing &&
+                existing.status === 'running' &&
+                existing.stage === ev.stage &&
+                existing.progress === ev.progress &&
+                existing.engine === ev.engine
+              ) {
+                return prev;
+              }
+              return {
+                cutoutJobs: {
+                  ...prev.cutoutJobs,
+                  [inboxId]: {
+                    status: 'running',
+                    stage: ev.stage,
+                    progress: ev.progress,
+                    engine: ev.engine,
+                  },
+                },
+              };
+            });
+          },
+        });
+
+        const latestState = get();
+        const currentInbox = latestState.inboxItems.find((item) => item.id === inboxId);
+        if (!currentInbox) {
+          return false;
+        }
+
+        const existingSticker = latestState.stickers.find((s) => s.inboxId === inboxId);
+        const targetWidth = result.width || currentInbox.width || 100;
+        const targetHeight = result.height || currentInbox.height || 100;
+        const sizeMm = computeDefaultStickerSizeMm(targetWidth, targetHeight, 48);
+
+        const stickerRecord: StickerRecord = {
+          id: existingSticker?.id ?? createId('sticker'),
+          projectId: currentInbox.projectId,
+          inboxId: currentInbox.id,
+          name: currentInbox.name,
+          cutoutBlob: result.cutoutBlob,
+          rawCutoutBlob: result.cutoutBlob,
+          thumbnailBlob: result.thumbnailBlob,
+          widthMm: sizeMm.widthMm,
+          heightMm: sizeMm.heightMm,
+          whiteBorderMm:
+            existingSticker?.whiteBorderMm ??
+            currentInbox.whiteBorderMm ??
+            DEFAULT_CUTOUT_WHITE_BORDER_MM,
+          shapeMask: 'none',
+          updatedAt: Date.now(),
+        };
+
+        const updatedInbox: InboxRecord = {
+          ...currentInbox,
+          state: 'cutout_done',
+          shapeMask: 'none',
+          updatedAt: Date.now(),
+        };
+
+        invalidateStickerRenderCaches();
+        await Promise.all([putSticker(stickerRecord), putInboxItem(updatedInbox)]);
+
+        set((prev) => {
+          const nextJobs = { ...prev.cutoutJobs };
+          delete nextJobs[inboxId];
+          const hasSticker = prev.stickers.some((s) => s.inboxId === inboxId);
+          return {
+            cutoutJobs: nextJobs,
+            stickers: hasSticker
+              ? prev.stickers.map((s) => (s.inboxId === inboxId ? stickerRecord : s))
+              : [...prev.stickers, stickerRecord],
+            inboxItems: prev.inboxItems.map((entry) =>
+              entry.id === inboxId ? updatedInbox : entry,
+            ),
+          };
+        });
+
+        options?.onSuccess?.(result.engine);
+        return true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Background removal failed';
+        set((prev) => ({
+          cutoutJobs: {
+            ...prev.cutoutJobs,
+            [inboxId]: {
+              status: 'error',
+              stage: 'processing',
+              progress: null,
+              errorMessage: message,
+            },
+          },
+        }));
+        options?.onError?.(message);
+        return false;
+      }
+    },
+
+    sendCutoutAndNext: (inboxId, options) => {
+      const state = get();
+      const target = state.inboxItems.find((item) => item.id === inboxId);
+      if (!target || target.state === 'error' || target.state === 'processing') {
+        return { added: false, nextInboxId: state.selectedInboxId };
+      }
+
+      get().addInboxItemToSheet(inboxId, { switchToSheet: false, ...options });
+
+      const currentItems = get().inboxItems;
+      const idx = currentItems.findIndex((item) => item.id === inboxId);
+      let nextInboxId: string | null = inboxId;
+      if (currentItems.length > 1 && idx >= 0) {
+        for (let offset = 1; offset < currentItems.length; offset += 1) {
+          const candidate = currentItems[(idx + offset) % currentItems.length];
+          if (candidate && candidate.state !== 'error') {
+            nextInboxId = candidate.id;
+            break;
+          }
+        }
+      }
+
+      if (nextInboxId && nextInboxId !== inboxId) {
+        set({ selectedInboxId: nextInboxId, activeTab: 'cutout' });
+        autosaveController.schedule();
+      }
+
+      return { added: true, nextInboxId };
+    },
+
+    setActiveSheet: (sheetId) => {
+      set((state) => {
+        const target = state.project.sheets.find((s) => s.id === sheetId);
+        if (!target) return state;
+        return {
+          project: {
+            ...state.project,
+            activeSheetId: target.id,
+            updatedAt: Date.now(),
+          },
+          selectedPlacementId: target.placements[0]?.id ?? null,
+        };
+      });
+      autosaveController.schedule();
+    },
+
+    createSheet: (namePrefix = 'Sheet') => {
+      set((state) => {
+        const activeSheet =
+          state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+          state.project.sheets[0];
+        const nextNum = state.project.sheets.length + 1;
+        const newSheet = createDefaultSheet(
+          createId('sheet'),
+          `${namePrefix} ${nextNum}`,
+          activeSheet?.paperSize ?? 'A4',
+          activeSheet?.orientation ?? 'portrait',
+          activeSheet?.marginMm ?? 5,
+          activeSheet?.gapMm ?? 3,
+        );
+        return {
+          project: {
+            ...state.project,
+            packStats: undefined,
+            sheets: [...state.project.sheets, newSheet],
+            activeSheetId: newSheet.id,
+            updatedAt: Date.now(),
+          },
+          selectedPlacementId: null,
+        };
+      });
+      autosaveController.schedule();
+    },
+
+    deleteSheet: (sheetId) => {
+      set((state) => {
+        if (state.project.sheets.length <= 1) return state;
+        const nextActiveId =
+          resolveNextSelectionAfterRemoval(
+            state.project.sheets,
+            sheetId,
+            state.project.activeSheetId,
+          ) ?? state.project.sheets[0].id;
+        const remainingSheets = state.project.sheets.filter((s) => s.id !== sheetId);
+        const nextSheet =
+          remainingSheets.find((s) => s.id === nextActiveId) ?? remainingSheets[0];
+
+        return {
+          project: {
+            ...state.project,
+            packStats: undefined,
+            sheets: remainingSheets,
+            activeSheetId: nextSheet.id,
+            updatedAt: Date.now(),
+          },
+          selectedPlacementId: nextSheet.placements[0]?.id ?? null,
+        };
+      });
+      autosaveController.schedule();
+    },
+
+    updateActiveSheetSetup: (patch) => {
+      set((state) => ({
+        project: {
+          ...mapActiveSheet(state.project, (sheet) => ({
+            ...sheet,
+            paperSize: patch.paperSize ?? sheet.paperSize,
+            orientation: patch.orientation ?? sheet.orientation,
+            cutGuides: patch.cutGuides !== undefined ? patch.cutGuides : sheet.cutGuides,
+            marginMm:
+              patch.marginMm !== undefined
+                ? Math.max(0, Math.min(35, Math.round(patch.marginMm * 10) / 10))
+                : sheet.marginMm,
+            gapMm:
+              patch.gapMm !== undefined
+                ? Math.max(0, Math.min(30, Math.round(patch.gapMm * 10) / 10))
+                : sheet.gapMm,
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    addInboxItemToSheet: (inboxId, options) => {
+      const state = get();
+      const inbox = state.inboxItems.find((item) => item.id === inboxId);
+      if (!inbox || inbox.state === 'error') return;
+
+      const sheet =
+        state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+        state.project.sheets[0];
+      if (!sheet) return;
+
+      const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
+      const size = computeDefaultStickerSizeMm(inbox.width || 100, inbox.height || 100, 48);
+      const occupiedWithUsed: readonly RectMm[] = [
+        ...sheet.placements,
+        ...usedAreasToRects(sheet.usedAreas),
+      ];
+
+      const cleanSpot = tryFindFreePlacementMm(
+        occupiedWithUsed,
+        size.widthMm,
+        size.heightMm,
+        0,
+        true,
+        page.widthMm,
+        page.heightMm,
+        sheet.marginMm,
+        sheet.gapMm,
+      );
+
+      const fallbackPos =
+        cleanSpot ??
+        findNextFreePlacementMm(
+          occupiedWithUsed,
+          size.widthMm,
+          size.heightMm,
+          0,
+          page.widthMm,
+          page.heightMm,
+          sheet.marginMm,
+          sheet.gapMm,
+        );
+
+      const sticker = state.stickers.find((s) => s.inboxId === inbox.id);
+      const defaultBorder = resolveDefaultWhiteBorderMm(inbox, sticker);
+
+      const newPlacement: SheetStickerPlacement = {
+        id: createId('stk'),
+        inboxId: inbox.id,
+        xMm: fallbackPos.xMm,
+        yMm: fallbackPos.yMm,
+        widthMm: size.widthMm,
+        heightMm: size.heightMm,
+        rotationDeg: cleanSpot ? cleanSpot.rotationDeg : 0,
+        locked: false,
+        aspectLocked: true,
+        lockOrientation: false,
+        whiteBorderMm: defaultBorder,
+      };
+
+      set((prev) => ({
+        activeTab: options?.switchToSheet ? 'sheet' : prev.activeTab,
+        selectedPlacementId: newPlacement.id,
+        project: {
+          ...mapActiveSheet(prev.project, (s) => ({
+            ...s,
+            placements: [...s.placements, newPlacement],
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+
+      const shouldRepack = !state.project.stableMode || cleanSpot === null;
+      if (shouldRepack) {
+        void get()
+          .rearrangeEverything({ sheetPrefix: options?.sheetPrefix })
+          .then((packed) => {
+            if (packed && state.project.stableMode && cleanSpot === null) {
+              options?.onRepacked?.();
+            }
+          });
+      }
+    },
+
+    addAllReadyToSheet: (options) => {
+      const state = get();
+      const ready = state.inboxItems.filter((item) => item.state === 'ready' || item.state === 'cutout_done');
+      if (ready.length === 0) return;
+
+      let hadOverflow = false;
+
+      set((prev) => {
+        const sheet =
+          prev.project.sheets.find((s) => s.id === prev.project.activeSheetId) ??
+          prev.project.sheets[0];
+        if (!sheet) return prev;
+        const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
+        const working = [...sheet.placements];
+        const obstacleRects = usedAreasToRects(sheet.usedAreas);
+        let lastAddedId: string | null = prev.selectedPlacementId;
+
+        for (const item of ready) {
+          const size = computeDefaultStickerSizeMm(item.width || 100, item.height || 100, 48);
+          const occupied: readonly RectMm[] = [...working, ...obstacleRects];
+          const cleanSpot = tryFindFreePlacementMm(
+            occupied,
+            size.widthMm,
+            size.heightMm,
+            0,
+            true,
+            page.widthMm,
+            page.heightMm,
+            sheet.marginMm,
+            sheet.gapMm,
+          );
+          if (!cleanSpot) {
+            hadOverflow = true;
+          }
+          const pos =
+            cleanSpot ??
+            findNextFreePlacementMm(
+              occupied,
+              size.widthMm,
+              size.heightMm,
+              0,
+              page.widthMm,
+              page.heightMm,
+              sheet.marginMm,
+              sheet.gapMm,
+            );
+          const sticker = prev.stickers.find((s) => s.inboxId === item.id);
+          const added: SheetStickerPlacement = {
+            id: createId('stk'),
+            inboxId: item.id,
+            xMm: pos.xMm,
+            yMm: pos.yMm,
+            widthMm: size.widthMm,
+            heightMm: size.heightMm,
+            rotationDeg: cleanSpot ? cleanSpot.rotationDeg : 0,
+            locked: false,
+            aspectLocked: true,
+            lockOrientation: false,
+            whiteBorderMm: resolveDefaultWhiteBorderMm(item, sticker),
+          };
+          working.push(added);
+          lastAddedId = added.id;
+        }
+
+        return {
+          selectedPlacementId: lastAddedId,
+          project: {
+            ...mapActiveSheet(prev.project, (s) => ({
+              ...s,
+              placements: working,
+            })),
+            packStats: undefined,
+          },
+        };
+      });
+      autosaveController.schedule();
+
+      if (!state.project.stableMode || hadOverflow) {
+        void get()
+          .rearrangeEverything({ sheetPrefix: options?.sheetPrefix })
+          .then((packed) => {
+            if (packed && state.project.stableMode && hadOverflow) {
+              options?.onRepacked?.();
+            }
+          });
+      }
+    },
+
+    selectPlacement: (placementId) => {
+      set({ selectedPlacementId: placementId });
+    },
+
+    updatePlacement: (placementId, patch) => {
+      set((state) => ({
+        project: {
+          ...mapActiveSheet(state.project, (sheet) => ({
+            ...sheet,
+            placements: sheet.placements.map((p) => {
+              if (p.id !== placementId) return p;
+              if (p.locked && patch.locked === undefined) {
+                return p;
+              }
+              const nextWidth =
+                patch.widthMm !== undefined
+                  ? Math.max(MIN_STICKER_MM, Math.round(patch.widthMm * 10) / 10)
+                  : p.widthMm;
+              const nextHeight =
+                patch.heightMm !== undefined
+                  ? Math.max(MIN_STICKER_MM, Math.round(patch.heightMm * 10) / 10)
+                  : p.heightMm;
+              const nextRot =
+                patch.rotationDeg !== undefined
+                  ? normalizeAngleDeg(patch.rotationDeg)
+                  : p.rotationDeg;
+
+              return {
+                ...p,
+                ...patch,
+                widthMm: nextWidth,
+                heightMm: nextHeight,
+                rotationDeg: nextRot,
+              };
+            }),
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    rotatePlacement: (placementId, deltaDeg) => {
+      set((state) => ({
+        project: {
+          ...mapActiveSheet(state.project, (sheet) => ({
+            ...sheet,
+            placements: sheet.placements.map((p) => {
+              if (p.id !== placementId || p.locked) return p;
+              return {
+                ...p,
+                rotationDeg: normalizeAngleDeg(p.rotationDeg + deltaDeg),
+              };
+            }),
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    duplicatePlacement: (placementId, options) => {
+      const state = get();
+      const sheet =
+        state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+        state.project.sheets[0];
+      if (!sheet) return;
+      const source = sheet.placements.find((p) => p.id === placementId);
+      if (!source) return;
+
+      const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
+      const occupied: readonly RectMm[] = [
+        ...sheet.placements,
+        ...usedAreasToRects(sheet.usedAreas),
+      ];
+      const cleanSpot = tryFindFreePlacementMm(
+        occupied,
+        source.widthMm,
+        source.heightMm,
+        source.rotationDeg,
+        !source.lockOrientation,
+        page.widthMm,
+        page.heightMm,
+        sheet.marginMm,
+        sheet.gapMm,
+      );
+
+      const pos =
+        cleanSpot ??
+        findNextFreePlacementMm(
+          occupied,
+          source.widthMm,
+          source.heightMm,
+          source.rotationDeg,
+          page.widthMm,
+          page.heightMm,
+          sheet.marginMm,
+          sheet.gapMm,
+        );
+
+      const copy: SheetStickerPlacement = {
+        ...source,
+        id: createId('stk'),
+        xMm: pos.xMm,
+        yMm: pos.yMm,
+        rotationDeg: cleanSpot ? cleanSpot.rotationDeg : source.rotationDeg,
+        locked: false,
+      };
+
+      set((prev) => ({
+        selectedPlacementId: copy.id,
+        project: {
+          ...mapActiveSheet(prev.project, (s) => ({
+            ...s,
+            placements: [...s.placements, copy],
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+
+      if (!state.project.stableMode || cleanSpot === null) {
+        void get()
+          .rearrangeEverything({ sheetPrefix: options?.sheetPrefix })
+          .then((packed) => {
+            if (packed && state.project.stableMode && cleanSpot === null) {
+              options?.onRepacked?.();
+            }
+          });
+      }
+    },
+
+    deletePlacement: (placementId) => {
+      set((state) => {
+        const sheet =
+          state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+          state.project.sheets[0];
+        if (!sheet) return state;
+        const target = sheet.placements.find((p) => p.id === placementId);
+        if (!target || target.locked) return state;
+
+        const nextSelected = resolveNextSelectionAfterRemoval(
+          sheet.placements,
+          placementId,
+          state.selectedPlacementId,
+        );
+
+        return {
+          selectedPlacementId: nextSelected,
+          project: {
+            ...mapActiveSheet(state.project, (s) => ({
+              ...s,
+              placements: s.placements.filter((p) => p.id !== placementId),
+            })),
+            packStats: undefined,
+          },
+        };
+      });
+      autosaveController.schedule();
+    },
+
+    toggleLockPlacement: (placementId) => {
+      set((state) => ({
+        project: mapActiveSheet(state.project, (sheet) => ({
+          ...sheet,
+          placements: sheet.placements.map((p) =>
+            p.id === placementId ? { ...p, locked: !p.locked } : p,
+          ),
+        })),
+      }));
+      autosaveController.schedule();
+    },
+
+    toggleLockOrientation: (placementId) => {
+      set((state) => ({
+        project: mapActiveSheet(state.project, (sheet) => ({
+          ...sheet,
+          placements: sheet.placements.map((p) =>
+            p.id === placementId ? { ...p, lockOrientation: !p.lockOrientation } : p,
+          ),
+        })),
+      }));
+      autosaveController.schedule();
+    },
+
+    setStickerCopies: (inboxId, targetCount, options) => {
+      const clampedTarget = Math.max(1, Math.min(200, Math.round(targetCount)));
+      const prevState = get();
+      let hadOverflow = false;
+      let addedCount = 0;
+
+      set((state) => {
+        const sheet =
+          state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+          state.project.sheets[0];
+        if (!sheet) return state;
+
+        const matching = sheet.placements.filter((p) => p.inboxId === inboxId);
+        if (matching.length === 0 || matching.length === clampedTarget) return state;
+
+        const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
+        const obstacleRects = usedAreasToRects(sheet.usedAreas);
+        let nextPlacements = [...sheet.placements];
+        let nextSelectedId = state.selectedPlacementId;
+
+        if (clampedTarget > matching.length) {
+          const template =
+            matching.find((p) => p.id === state.selectedPlacementId) ?? matching[matching.length - 1];
+          const toAdd = clampedTarget - matching.length;
+          addedCount = toAdd;
+          for (let i = 0; i < toAdd; i += 1) {
+            const occupied: readonly RectMm[] = [...nextPlacements, ...obstacleRects];
+            const cleanSpot = tryFindFreePlacementMm(
+              occupied,
+              template.widthMm,
+              template.heightMm,
+              template.rotationDeg,
+              !template.lockOrientation,
+              page.widthMm,
+              page.heightMm,
+              sheet.marginMm,
+              sheet.gapMm,
+            );
+            if (!cleanSpot) {
+              hadOverflow = true;
+            }
+            const pos =
+              cleanSpot ??
+              findNextFreePlacementMm(
+                occupied,
+                template.widthMm,
+                template.heightMm,
+                template.rotationDeg,
+                page.widthMm,
+                page.heightMm,
+                sheet.marginMm,
+                sheet.gapMm,
+              );
+            nextPlacements.push({
+              ...template,
+              id: createId('stk'),
+              xMm: pos.xMm,
+              yMm: pos.yMm,
+              rotationDeg: cleanSpot ? cleanSpot.rotationDeg : template.rotationDeg,
+              locked: false,
+            });
+          }
+        } else {
+          let toRemove = matching.length - clampedTarget;
+          const removableIds = new Set<string>();
+          for (let i = nextPlacements.length - 1; i >= 0 && toRemove > 0; i -= 1) {
+            const p = nextPlacements[i];
+            if (p.inboxId === inboxId && !p.locked) {
+              removableIds.add(p.id);
+              toRemove -= 1;
+            }
+          }
+          nextPlacements = nextPlacements.filter((p) => !removableIds.has(p.id));
+          if (nextSelectedId && removableIds.has(nextSelectedId)) {
+            nextSelectedId = nextPlacements.find((p) => p.inboxId === inboxId)?.id ?? nextPlacements[0]?.id ?? null;
+          }
+        }
+
+        return {
+          selectedPlacementId: nextSelectedId,
+          project: {
+            ...mapActiveSheet(state.project, (s) => ({
+              ...s,
+              placements: nextPlacements,
+            })),
+            packStats: undefined,
+          },
+        };
+      });
+      autosaveController.schedule();
+
+      if (addedCount > 0 && (!prevState.project.stableMode || hadOverflow)) {
+        void get()
+          .rearrangeEverything({ sheetPrefix: options?.sheetPrefix })
+          .then((packed) => {
+            if (packed && prevState.project.stableMode && hadOverflow) {
+              options?.onRepacked?.();
+            }
+          });
+      }
+    },
+
+    toggleStableMode: () => {
+      set((state) => ({
+        project: {
+          ...state.project,
+          stableMode: !state.project.stableMode,
+          updatedAt: Date.now(),
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    setPackEffort: (effort) => {
+      set((state) => ({
+        project: {
+          ...state.project,
+          packEffort: effort,
+          updatedAt: Date.now(),
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    cancelPacking: () => {
+      if (activePackHandle) {
+        activePackHandle.cancel();
+        activePackHandle = null;
+      }
+      set({ isPacking: false, packProgress: null });
+    },
+
+    toggleSheetCutGuides: () => {
+      set((state) => ({
+        project: mapActiveSheet(state.project, (sheet) => ({
+          ...sheet,
+          cutGuides: sheet.cutGuides === false,
+        })),
+      }));
+      autosaveController.schedule();
+    },
+
+    setCutoutWhiteBorder: async (inboxId, borderMm) => {
+      const clamped = Math.max(0, Math.min(8, Math.round(borderMm * 10) / 10));
+      const now = Date.now();
+
+      set((curr) => ({
+        inboxItems: curr.inboxItems.map((i) =>
+          i.id === inboxId ? { ...i, whiteBorderMm: clamped, updatedAt: now } : i,
+        ),
+        stickers: curr.stickers.map((s) =>
+          s.inboxId === inboxId ? { ...s, whiteBorderMm: clamped, updatedAt: now } : s,
+        ),
+        project: {
+          ...curr.project,
+          sheets: curr.project.sheets.map((sheet) => ({
+            ...sheet,
+            placements: sheet.placements.map((p) =>
+              p.inboxId === inboxId ? { ...p, whiteBorderMm: clamped } : p,
+            ),
+          })),
+          updatedAt: now,
+        },
+      }));
+      autosaveController.schedule();
+
+      const latest = get();
+      const existingInbox = latest.inboxItems.find((i) => i.id === inboxId);
+      const existingSticker = latest.stickers.find((s) => s.inboxId === inboxId);
+      if (existingSticker) {
+        await putSticker(existingSticker).catch(() => undefined);
+      }
+      if (existingInbox) {
+        await putInboxItem(existingInbox).catch(() => undefined);
+      }
+    },
+
+    placeFreeSpaceSuggestion: (suggestion) => {
+      const state = get();
+      const inbox = state.inboxItems.find((i) => i.id === suggestion.inboxId);
+      if (!inbox || inbox.state === 'error') return;
+      const sticker = state.stickers.find((s) => s.inboxId === inbox.id);
+
+      const placed: SheetStickerPlacement = {
+        id: createId('stk'),
+        inboxId: inbox.id,
+        xMm: suggestion.xMm,
+        yMm: suggestion.yMm,
+        widthMm: suggestion.widthMm,
+        heightMm: suggestion.heightMm,
+        rotationDeg: suggestion.rotationDeg,
+        locked: false,
+        aspectLocked: true,
+        lockOrientation: false,
+        whiteBorderMm: resolveDefaultWhiteBorderMm(inbox, sticker),
+      };
+
+      set((curr) => ({
+        selectedPlacementId: placed.id,
+        project: {
+          ...mapActiveSheet(curr.project, (sheet) => ({
+            ...sheet,
+            placements: [...sheet.placements, placed],
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    growSelectedToFill: async (placementId) => {
+      const state = get();
+      const sheet =
+        state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+        state.project.sheets[0];
+      if (!sheet) return false;
+
+      const target = sheet.placements.find((p) => p.id === placementId);
+      if (!target || target.locked) return false;
+
+      const others = sheet.placements.filter((p) => p.id !== placementId);
+      const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
+      const masks = await collectMasksForInboxIds(
+        sheet.placements.map((p) => p.inboxId),
+        state.inboxItems,
+        state.stickers,
+      );
+
+      const grown = growPlacementToFill(
+        target,
+        others,
+        masks,
+        page.widthMm,
+        page.heightMm,
+        sheet.marginMm,
+        sheet.gapMm,
+        sheet.usedAreas ?? [],
+      );
+
+      if (!grown.grew) {
+        return false;
+      }
+
+      set((curr) => ({
+        project: {
+          ...mapActiveSheet(curr.project, (s) => ({
+            ...s,
+            placements: s.placements.map((p) =>
+              p.id === placementId
+                ? {
+                    ...p,
+                    xMm: grown.xMm,
+                    yMm: grown.yMm,
+                    widthMm: grown.widthMm,
+                    heightMm: grown.heightMm,
+                  }
+                : p,
+            ),
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+      return true;
+    },
+
+    scaleAllToFillSheet: async (options) => {
+      const state = get();
+      const sheet =
+        state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+        state.project.sheets[0];
+      if (!sheet || sheet.placements.length === 0) return 1;
+
+      const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
+      const masks = await collectMasksForInboxIds(
+        sheet.placements.map((p) => p.inboxId),
+        state.inboxItems,
+        state.stickers,
+      );
+
+      const stickerMap = new Map(state.stickers.map((s) => [s.inboxId, s]));
+      const inboxMap = new Map(state.inboxItems.map((i) => [i.id, i]));
+      const items: ContourPackItemInput[] = sheet.placements.map((p) => ({
+        id: p.id,
+        inboxId: p.inboxId,
+        widthMm: p.widthMm,
+        heightMm: p.heightMm,
+        currentRotationDeg: p.rotationDeg,
+        lockOrientation: p.lockOrientation || p.locked,
+        whiteBorderMm:
+          p.whiteBorderMm ??
+          resolveDefaultWhiteBorderMm(inboxMap.get(p.inboxId), stickerMap.get(p.inboxId)),
+        contourMask: masks.get(p.inboxId),
+      }));
+
+      set({ isPacking: true, packProgress: 10 });
+      try {
+        const effort: PackEffortLevel = state.project.packEffort ?? 'balanced';
+        const { result, scaleFactor } = await scaleAllPlacementsToFillSheet(
+          items,
+          {
+            pageWidthMm: page.widthMm,
+            pageHeightMm: page.heightMm,
+            marginMm: sheet.marginMm,
+            gapMm: sheet.gapMm,
+            obstacles: sheet.usedAreas ?? [],
+          },
+          effort,
+        );
+
+        if (scaleFactor <= 1.01) {
+          set({ isPacking: false, packProgress: null });
+          return 1;
+        }
+
+        const placementMeta = new Map(sheet.placements.map((p) => [p.id, p]));
+        const nextPlacements: SheetStickerPlacement[] = [];
+        for (const packed of result.placements) {
+          const orig = placementMeta.get(packed.id);
+          if (!orig) continue;
+          nextPlacements.push({
+            ...orig,
+            xMm: packed.xMm,
+            yMm: packed.yMm,
+            widthMm: packed.widthMm,
+            heightMm: packed.heightMm,
+            rotationDeg: packed.rotationDeg,
+          });
+        }
+
+        set((curr) => ({
+          isPacking: false,
+          packProgress: null,
+          project: {
+            ...mapActiveSheet(curr.project, (s) => ({
+              ...s,
+              placements: nextPlacements,
+            })),
+            packStats: {
+              paperUsedPct: result.paperUsedPct,
+              paperSavedPct: result.paperSavedPct,
+            },
+            updatedAt: Date.now(),
+          },
+        }));
+        autosaveController.schedule();
+        options?.onRepacked?.();
+        return scaleFactor;
+      } catch (err) {
+        console.error('Scale all failed:', err);
+        set({ isPacking: false, packProgress: null });
+        return 1;
+      }
+    },
+
+    autoArrange: async (options) => {
+      return get().rearrangeEverything(options);
+    },
+
+    rearrangeEverything: async (options) => {
+      const state = get();
+      const allPlacements = state.project.sheets.flatMap((s) => s.placements);
+      if (allPlacements.length === 0) return false;
+
+      const templateSheet =
+        state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+        state.project.sheets[0];
+      if (!templateSheet) return false;
+
+      if (activePackHandle) {
+        activePackHandle.cancel();
+        activePackHandle = null;
+      }
+
+      const page = getPageDimensionsMm(templateSheet.paperSize, templateSheet.orientation);
+      const placementMeta = new Map<string, SheetStickerPlacement>(
+        allPlacements.map((p) => [p.id, p]),
+      );
+
+      set({ isPacking: true, packProgress: 5 });
+
+      const masks = await collectMasksForInboxIds(
+        allPlacements.map((p) => p.inboxId),
+        state.inboxItems,
+        state.stickers,
+      );
+      const stickerMap = new Map(state.stickers.map((s) => [s.inboxId, s]));
+      const inboxMap = new Map(state.inboxItems.map((i) => [i.id, i]));
+
+      const items: ContourPackItemInput[] = allPlacements.map((p) => ({
+        id: p.id,
+        inboxId: p.inboxId,
+        widthMm: p.widthMm,
+        heightMm: p.heightMm,
+        currentRotationDeg: p.rotationDeg,
+        lockOrientation: p.lockOrientation,
+        whiteBorderMm:
+          p.whiteBorderMm ??
+          resolveDefaultWhiteBorderMm(inboxMap.get(p.inboxId), stickerMap.get(p.inboxId)),
+        contourMask: masks.get(p.inboxId),
+      }));
+
+      const effort: PackEffortLevel = state.project.packEffort ?? 'balanced';
+
+      const handle = startPackInWorker(
+        items,
+        {
+          pageWidthMm: page.widthMm,
+          pageHeightMm: page.heightMm,
+          marginMm: templateSheet.marginMm,
+          gapMm: templateSheet.gapMm,
+          obstaclesByPageIndex: sheetObstaclesByPage(state.project.sheets),
+        },
+        {
+          effort,
+          onProgress: (pct) => {
+            if (activePackHandle?.requestId === handle.requestId) {
+              set({ packProgress: pct });
+            }
+          },
+        },
+      );
+      activePackHandle = handle;
+
+      try {
+        const result = await handle.promise;
+        if (activePackHandle?.requestId === handle.requestId) {
+          activePackHandle = null;
+        }
+
+        const prefix = options?.sheetPrefix ?? 'Sheet';
+        const existingSheets = get().project.sheets;
+        const grouped: SheetStickerPlacement[][] = Array.from(
+          { length: result.pageCount },
+          () => [],
+        );
+
+        for (const packed of result.placements) {
+          const orig = placementMeta.get(packed.id);
+          if (!orig) continue;
+          const bucket = grouped[packed.pageIndex] ?? grouped[0];
+          bucket.push({
+            ...orig,
+            xMm: packed.xMm,
+            yMm: packed.yMm,
+            widthMm: packed.widthMm,
+            heightMm: packed.heightMm,
+            rotationDeg: packed.rotationDeg,
+          });
+        }
+
+        const nextSheets: SheetPageRecord[] = grouped.map((placements, idx) => {
+          const existing = existingSheets[idx];
+          return {
+            id: existing?.id ?? createId('sheet'),
+            name: existing?.name ?? `${prefix} ${idx + 1}`,
+            paperSize: templateSheet.paperSize,
+            orientation: templateSheet.orientation,
+            marginMm: templateSheet.marginMm,
+            gapMm: templateSheet.gapMm,
+            cutGuides: existing?.cutGuides ?? templateSheet.cutGuides ?? true,
+            usedAreas: existing?.usedAreas ?? [],
+            placements,
+          };
+        });
+
+        set((curr) => {
+          const selectedId = curr.selectedPlacementId;
+          const sheetWithSelected = selectedId
+            ? nextSheets.find((s) => s.placements.some((p) => p.id === selectedId))
+            : undefined;
+          const nextActiveSheetId =
+            sheetWithSelected?.id ??
+            (nextSheets.some((s) => s.id === curr.project.activeSheetId)
+              ? curr.project.activeSheetId
+              : nextSheets[0].id);
+
+          return {
+            isPacking: false,
+            packProgress: null,
+            project: {
+              ...curr.project,
+              activeSheetId: nextActiveSheetId,
+              sheets: nextSheets,
+              packStats: {
+                paperUsedPct: result.paperUsedPct,
+                paperSavedPct: result.paperSavedPct,
+              },
+              updatedAt: Date.now(),
+            },
+          };
+        });
+        autosaveController.schedule();
+        return true;
+      } catch (err) {
+        if (activePackHandle?.requestId === handle.requestId) {
+          activePackHandle = null;
+        }
+        if (err instanceof PackCancelledError) {
+          set({ isPacking: false, packProgress: null });
+          return false;
+        }
+        console.error('Packing failed:', err);
+        set({ isPacking: false, packProgress: null });
+        return false;
+      }
+    },
+
+    fitOrRepackAfterEnlarge: async (placementId, options) => {
+      const state = get();
+      const sheet =
+        state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+        state.project.sheets[0];
+      if (!sheet) return 'in_place';
+
+      const target = sheet.placements.find((p) => p.id === placementId);
+      if (!target || target.locked) return 'in_place';
+
+      const others = sheet.placements.filter((p) => p.id !== placementId);
+      const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
+
+      const masks = await collectMasksForInboxIds(
+        sheet.placements.map((p) => p.inboxId),
+        state.inboxItems,
+        state.stickers,
+      );
+      const contourCols = computeContourCollisions(
+        sheet.placements,
+        masks,
+        page.widthMm,
+        page.heightMm,
+        sheet.marginMm,
+        0.5,
+        sheet.usedAreas ?? [],
+      );
+      const targetCol = contourCols[placementId];
+      const occupiedOthers: readonly RectMm[] = [
+        ...others,
+        ...usedAreasToRects(sheet.usedAreas),
+      ];
+      const fitsInPlace = targetCol
+        ? !targetCol.overlapping && !targetCol.outOfMargin
+        : doesPlacementFitCleanly(
+            target,
+            occupiedOthers,
+            page.widthMm,
+            page.heightMm,
+            sheet.marginMm,
+            sheet.gapMm,
+          );
+
+      if (fitsInPlace) {
+        return 'in_place';
+      }
+
+      if (state.project.stableMode) {
+        const cleanSpot = tryFindFreePlacementMm(
+          occupiedOthers,
+          target.widthMm,
+          target.heightMm,
+          target.rotationDeg,
+          !target.lockOrientation,
+          page.widthMm,
+          page.heightMm,
+          sheet.marginMm,
+          sheet.gapMm,
+        );
+
+        if (cleanSpot) {
+          set((curr) => ({
+            project: {
+              ...mapActiveSheet(curr.project, (s) => ({
+                ...s,
+                placements: s.placements.map((p) =>
+                  p.id === placementId
+                    ? {
+                        ...p,
+                        xMm: cleanSpot.xMm,
+                        yMm: cleanSpot.yMm,
+                        rotationDeg: cleanSpot.rotationDeg,
+                      }
+                    : p,
+                ),
+              })),
+              packStats: undefined,
+            },
+          }));
+          autosaveController.schedule();
+          return 'moved_self';
+        }
+      }
+
+      const packed = await get().rearrangeEverything({ sheetPrefix: options?.sheetPrefix });
+      if (packed) {
+        options?.onRepacked?.();
+      }
+      return 'repacked';
+    },
+
+    applyPrecisionCutoutResult: async ({
+      inboxId,
+      cutoutBlob,
+      thumbnailBlob,
+      width,
+      height,
+    }) => {
+      const state = get();
+      const inbox = state.inboxItems.find((i) => i.id === inboxId);
+      if (!inbox) return;
+
+      const existingSticker = state.stickers.find((s) => s.inboxId === inboxId);
+      const sizeMm = computeDefaultStickerSizeMm(width || inbox.width || 100, height || inbox.height || 100, 48);
+      const now = Date.now();
+
+      const stickerRecord: StickerRecord = {
+        id: existingSticker?.id ?? createId('sticker'),
+        projectId: inbox.projectId,
+        inboxId: inbox.id,
+        name: inbox.name,
+        cutoutBlob,
+        rawCutoutBlob: cutoutBlob,
+        thumbnailBlob,
+        widthMm: existingSticker?.widthMm ?? sizeMm.widthMm,
+        heightMm: existingSticker?.heightMm ?? sizeMm.heightMm,
+        whiteBorderMm:
+          existingSticker?.whiteBorderMm ??
+          inbox.whiteBorderMm ??
+          DEFAULT_CUTOUT_WHITE_BORDER_MM,
+        shapeMask: 'none',
+        updatedAt: now,
+      };
+
+      const updatedInbox: InboxRecord = {
+        ...inbox,
+        width: width || inbox.width,
+        height: height || inbox.height,
+        state: 'cutout_done',
+        shapeMask: 'none',
+        updatedAt: now,
+      };
+
+      invalidateStickerRenderCaches();
+      await Promise.all([
+        putSticker(stickerRecord).catch(() => undefined),
+        putInboxItem(updatedInbox).catch(() => undefined),
+      ]);
+
+      set((curr) => ({
+        inboxItems: curr.inboxItems.map((entry) =>
+          entry.id === inboxId ? updatedInbox : entry,
+        ),
+        stickers: curr.stickers.some((s) => s.inboxId === inboxId)
+          ? curr.stickers.map((s) => (s.inboxId === inboxId ? stickerRecord : s))
+          : [...curr.stickers, stickerRecord],
+      }));
+      autosaveController.schedule();
+    },
+
+    applyShapeMaskToInbox: async (inboxId, shapeMask) => {
+      const state = get();
+      const inbox = state.inboxItems.find((i) => i.id === inboxId);
+      if (!inbox || inbox.state === 'processing' || inbox.state === 'error') return;
+
+      const existingSticker = state.stickers.find((s) => s.inboxId === inboxId);
+      const baseBlob =
+        existingSticker?.rawCutoutBlob ??
+        existingSticker?.cutoutBlob ??
+        inbox.orientedBlob ??
+        inbox.originalBlob;
+
+      const maskedBlob =
+        shapeMask === 'none'
+          ? baseBlob
+          : await applyShapeMaskToBlob(baseBlob, shapeMask);
+      const thumbBlob = await createThumbFromBlob(maskedBlob);
+      const now = Date.now();
+      const sizeMm = computeDefaultStickerSizeMm(inbox.width || 100, inbox.height || 100, 48);
+
+      const stickerRecord: StickerRecord = {
+        id: existingSticker?.id ?? createId('sticker'),
+        projectId: inbox.projectId,
+        inboxId: inbox.id,
+        name: inbox.name,
+        cutoutBlob: maskedBlob,
+        rawCutoutBlob: existingSticker?.rawCutoutBlob ?? baseBlob,
+        thumbnailBlob: thumbBlob,
+        widthMm: existingSticker?.widthMm ?? sizeMm.widthMm,
+        heightMm: existingSticker?.heightMm ?? sizeMm.heightMm,
+        whiteBorderMm:
+          existingSticker?.whiteBorderMm ??
+          inbox.whiteBorderMm ??
+          DEFAULT_CUTOUT_WHITE_BORDER_MM,
+        shapeMask,
+        updatedAt: now,
+      };
+
+      const updatedInbox: InboxRecord = {
+        ...inbox,
+        state: 'cutout_done',
+        shapeMask,
+        updatedAt: now,
+      };
+
+      invalidateStickerRenderCaches();
+      await Promise.all([
+        putSticker(stickerRecord).catch(() => undefined),
+        putInboxItem(updatedInbox).catch(() => undefined),
+      ]);
+
+      set((curr) => ({
+        inboxItems: curr.inboxItems.map((entry) =>
+          entry.id === inboxId ? updatedInbox : entry,
+        ),
+        stickers: curr.stickers.some((s) => s.inboxId === inboxId)
+          ? curr.stickers.map((s) => (s.inboxId === inboxId ? stickerRecord : s))
+          : [...curr.stickers, stickerRecord],
+      }));
+      autosaveController.schedule();
+    },
+
+    addUsedArea: (rect) => {
+      const area: UsedSheetAreaRect = {
+        id: createId('used'),
+        xMm: Math.round(rect.xMm * 10) / 10,
+        yMm: Math.round(rect.yMm * 10) / 10,
+        widthMm: Math.max(4, Math.round(rect.widthMm * 10) / 10),
+        heightMm: Math.max(4, Math.round(rect.heightMm * 10) / 10),
+      };
+      set((state) => ({
+        project: {
+          ...mapActiveSheet(state.project, (sheet) => ({
+            ...sheet,
+            usedAreas: [...(sheet.usedAreas ?? []), area],
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    removeUsedArea: (areaId) => {
+      set((state) => ({
+        project: {
+          ...mapActiveSheet(state.project, (sheet) => ({
+            ...sheet,
+            usedAreas: (sheet.usedAreas ?? []).filter((u) => u.id !== areaId),
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    clearUsedAreas: () => {
+      set((state) => ({
+        project: {
+          ...mapActiveSheet(state.project, (sheet) => ({
+            ...sheet,
+            usedAreas: [],
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    saveRemainingPaperPreset: (presetName) => {
+      const state = get();
+      const sheet =
+        state.project.sheets.find((s) => s.id === state.project.activeSheetId) ??
+        state.project.sheets[0];
+      if (!sheet) return;
+      const preset = buildLeftoverPresetFromSheet(sheet, presetName);
+      set((curr) => ({
+        project: {
+          ...curr.project,
+          leftoverPresets: [preset, ...(curr.project.leftoverPresets ?? [])].slice(0, 12),
+          updatedAt: Date.now(),
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    applyLeftoverPreset: (presetId) => {
+      const state = get();
+      const preset = (state.project.leftoverPresets ?? []).find((p) => p.id === presetId);
+      if (!preset) return;
+      set((curr) => ({
+        project: {
+          ...mapActiveSheet(curr.project, (sheet) => ({
+            ...sheet,
+            paperSize: preset.paperSize,
+            orientation: preset.orientation,
+            marginMm: preset.marginMm,
+            usedAreas: preset.usedAreas.map((u) => ({ ...u, id: createId('used') })),
+          })),
+          packStats: undefined,
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    deleteLeftoverPreset: (presetId) => {
+      set((curr) => ({
+        project: {
+          ...curr.project,
+          leftoverPresets: (curr.project.leftoverPresets ?? []).filter((p) => p.id !== presetId),
+          updatedAt: Date.now(),
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    addGeneratedLabels: async ({ assets, addToSheet, sheetPrefix }) => {
+      if (assets.length === 0) return 0;
+      if (!get().isHydrated) {
+        await get().hydrate();
+      }
+      const now = Date.now();
+      const projectId = get().project.id;
+      const newInbox: InboxRecord[] = [];
+      const newStickers: StickerRecord[] = [];
+
+      for (let i = 0; i < assets.length; i += 1) {
+        const asset = assets[i];
+        const inboxId = createId('lbl');
+        const safeName = `${asset.text.slice(0, 28)}.png`;
+
+        newInbox.push({
+          id: inboxId,
+          projectId,
+          name: safeName,
+          mimeType: 'image/png',
+          sizeBytes: asset.blob.size,
+          originalBlob: asset.blob,
+          orientedBlob: asset.blob,
+          thumbnailBlob: asset.thumbnailBlob,
+          width: asset.pixelWidth,
+          height: asset.pixelHeight,
+          exifOrientation: 1,
+          state: 'cutout_done',
+          whiteBorderMm: 0,
+          shapeMask: 'none',
+          createdAt: now + i,
+          updatedAt: now + i,
+        });
+
+        newStickers.push({
+          id: createId('sticker'),
+          projectId,
+          inboxId,
+          name: safeName,
+          cutoutBlob: asset.blob,
+          rawCutoutBlob: asset.blob,
+          thumbnailBlob: asset.thumbnailBlob,
+          widthMm: asset.widthMm,
+          heightMm: asset.heightMm,
+          whiteBorderMm: 0,
+          shapeMask: 'none',
+          updatedAt: now + i,
+        });
+      }
+
+      invalidateStickerRenderCaches();
+      await Promise.all([
+        ...newInbox.map((rec) => putInboxItem(rec).catch(() => undefined)),
+        ...newStickers.map((stk) => putSticker(stk).catch(() => undefined)),
+      ]);
+
+      set((curr) => {
+        if (!addToSheet) {
+          return {
+            inboxItems: [...curr.inboxItems, ...newInbox],
+            stickers: [...curr.stickers, ...newStickers],
+            selectedInboxId: newInbox[0]?.id ?? curr.selectedInboxId,
+          };
+        }
+
+        const activeSheet =
+          curr.project.sheets.find((s) => s.id === curr.project.activeSheetId) ??
+          curr.project.sheets[0];
+        if (!activeSheet) {
+          return {
+            inboxItems: [...curr.inboxItems, ...newInbox],
+            stickers: [...curr.stickers, ...newStickers],
+          };
+        }
+        const page = getPageDimensionsMm(activeSheet.paperSize, activeSheet.orientation);
+        const working = [...activeSheet.placements];
+        const obsRects = usedAreasToRects(activeSheet.usedAreas);
+        let lastPlacementId = curr.selectedPlacementId;
+
+        for (let i = 0; i < newStickers.length; i += 1) {
+          const stk = newStickers[i];
+          const occupied: readonly RectMm[] = [...working, ...obsRects];
+          const cleanSpot = tryFindFreePlacementMm(
+            occupied,
+            stk.widthMm,
+            stk.heightMm,
+            0,
+            true,
+            page.widthMm,
+            page.heightMm,
+            activeSheet.marginMm,
+            activeSheet.gapMm,
+          );
+          const pos =
+            cleanSpot ??
+            findNextFreePlacementMm(
+              occupied,
+              stk.widthMm,
+              stk.heightMm,
+              0,
+              page.widthMm,
+              page.heightMm,
+              activeSheet.marginMm,
+              activeSheet.gapMm,
+            );
+          const placement: SheetStickerPlacement = {
+            id: createId('stk'),
+            inboxId: stk.inboxId,
+            xMm: pos.xMm,
+            yMm: pos.yMm,
+            widthMm: stk.widthMm,
+            heightMm: stk.heightMm,
+            rotationDeg: cleanSpot ? cleanSpot.rotationDeg : 0,
+            locked: false,
+            aspectLocked: true,
+            lockOrientation: false,
+            whiteBorderMm: 0,
+          };
+          working.push(placement);
+          lastPlacementId = placement.id;
+        }
+
+        return {
+          inboxItems: [...curr.inboxItems, ...newInbox],
+          stickers: [...curr.stickers, ...newStickers],
+          selectedInboxId: newInbox[0]?.id ?? curr.selectedInboxId,
+          selectedPlacementId: lastPlacementId,
+          activeTab: 'sheet',
+          project: {
+            ...mapActiveSheet(curr.project, (s) => ({
+              ...s,
+              placements: working,
+            })),
+            packStats: undefined,
+          },
+        };
+      });
+      autosaveController.schedule();
+
+      if (addToSheet) {
+        await get().rearrangeEverything({ sheetPrefix });
+      }
+      return newInbox.length;
+    },
+
+    applyStarterTemplate: async ({ templateId, lang }) => {
+      if (!get().isHydrated) {
+        await get().hydrate();
+      }
+      const projectId = get().project.id;
+      const built = await buildStarterTemplateWorkspace({
+        templateId,
+        projectId,
+        lang,
+      });
+
+      const curr = get();
+      const updatedProject: ProjectRecord = {
+        ...curr.project,
+        activeTab: 'sheet',
+        activeSheetId: built.sheet.id,
+        sheets: [built.sheet],
+        activeInboxId: built.inboxItems[0]?.id ?? null,
+        packStats: undefined,
+        updatedAt: Date.now(),
+      };
+      const mergedInbox = [...curr.inboxItems, ...built.inboxItems];
+      const mergedStickers = [...curr.stickers, ...built.stickers];
+
+      invalidateStickerRenderCaches();
+      await replaceProjectSnapshot({
+        project: updatedProject,
+        inboxItems: mergedInbox,
+        stickers: mergedStickers,
+      }).catch(() => undefined);
+
+      set({
+        project: updatedProject,
+        inboxItems: mergedInbox,
+        stickers: mergedStickers,
+        selectedInboxId: built.inboxItems[0]?.id ?? null,
+        selectedPlacementId: built.sheet.placements[0]?.id ?? null,
+        activeTab: 'sheet',
+      });
+    },
+
+    exportBackupZip: async () => {
+      await get().flushAutosave();
+      const state = get();
+      const blob = await createWorkspaceBackupZipBlob({
+        project: state.project,
+        inboxItems: state.inboxItems,
+        stickers: state.stickers,
+      });
+      const stamp = new Date().toISOString().slice(0, 10);
+      triggerBlobDownload(blob, `stikers-backup-${stamp}.zip`);
+    },
+
+    importBackupZip: async (file) => {
+      const restored = await restoreWorkspaceFromBackupZip(file);
+      const savedProject = await replaceProjectSnapshot({
+        project: restored.project,
+        inboxItems: restored.inboxItems,
+        stickers: restored.stickers,
+      });
+      const activeSheet =
+        savedProject.sheets.find((s) => s.id === savedProject.activeSheetId) ??
+        savedProject.sheets[0];
+
+      invalidateStickerRenderCaches();
+      set({
+        project: savedProject,
+        inboxItems: restored.inboxItems,
+        stickers: restored.stickers,
+        cutoutJobs: {},
+        selectedInboxId:
+          savedProject.activeInboxId &&
+          restored.inboxItems.some((i) => i.id === savedProject.activeInboxId)
+            ? savedProject.activeInboxId
+            : restored.inboxItems[0]?.id ?? null,
+        selectedPlacementId: activeSheet?.placements[0]?.id ?? null,
+        activeTab: savedProject.activeTab,
+        isPacking: false,
+        packProgress: null,
+      });
+    },
+  };
+});
+

@@ -1,0 +1,1308 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
+import {
+  ArrowLeftRight,
+  Brush,
+  Eraser,
+  Lasso,
+  Pipette,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+} from 'lucide-react';
+import type { InboxRecord, StickerRecord } from '../db/models';
+import { useI18n } from '../i18n/I18nContext';
+import { useTheme } from '../theme/ThemeContext';
+import {
+  Button,
+  IconClose,
+  IconRedo,
+  IconUndo,
+  IconWand,
+  ProgressRing,
+  SegmentedControl,
+  Slider,
+} from './ui';
+import {
+  DEFAULT_EDGE_REFINEMENT,
+  LAB_TILE_SIZE,
+  applyBrushSegmentToTiledMask,
+  applyColorRangeToTiledMask,
+  applyEdgeRefinementToRgba,
+  applyLassoToTiledMask,
+  applyMagicWandToTiledMask,
+  captureTileDiffs,
+  createEmptyLabHistory,
+  createTiledMaskFromAlpha,
+  flattenTiledMaskToAlpha,
+  pushLabHistoryEntry,
+  redoLabHistoryStep,
+  undoLabHistoryStep,
+  type EdgeRefinementParams,
+  type LabHistoryStack,
+  type LabToolId,
+  type TiledAlphaMaskLayer,
+} from '../utils/cutoutLabEngine';
+
+interface CutoutLabModalProps {
+  readonly open: boolean;
+  readonly inboxItem: InboxRecord | null;
+  readonly sticker: StickerRecord | null;
+  readonly onClose: () => void;
+  readonly onApply: (params: {
+    readonly inboxId: string;
+    readonly cutoutBlob: Blob;
+    readonly thumbnailBlob: Blob;
+    readonly width: number;
+    readonly height: number;
+  }) => Promise<void>;
+}
+
+const ZOOM_PRESETS = [
+  { label: 'Fit', value: -1 },
+  { label: '100%', value: 1 },
+  { label: '800%', value: 8 },
+  { label: '1600%', value: 16 },
+  { label: '3200%', value: 32 },
+] as const;
+
+export function CutoutLabModal({
+  open,
+  inboxItem,
+  sticker,
+  onClose,
+  onApply,
+}: CutoutLabModalProps) {
+  const { t } = useI18n();
+  const { resolvedTheme } = useTheme();
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [tool, setTool] = useState<LabToolId>('erase');
+  const [subMode, setSubMode] = useState<'erase' | 'restore'>('erase');
+  const [brushSize, setBrushSize] = useState<number>(28);
+  const [hardness, setHardness] = useState<number>(85);
+  const [tolerance, setTolerance] = useState<number>(26);
+  const [refinement, setRefinement] = useState<EdgeRefinementParams>(DEFAULT_EDGE_REFINEMENT);
+  const [showRefinePanel, setShowRefinePanel] = useState<boolean>(true);
+
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [viewport, setViewport] = useState<{ width: number; height: number }>({
+    width: 640,
+    height: 480,
+  });
+
+  // Before/After split curtain: 100 = 100% After visible (full editing), < 100 splits screen
+  const [compareOpen, setCompareOpen] = useState<boolean>(false);
+  const [curtainRatio, setCurtainRatio] = useState<number>(0.5);
+
+  const [history, setHistory] = useState<LabHistoryStack>(createEmptyLabHistory);
+  const [renderTick, setRenderTick] = useState<number>(0);
+  const [isApplying, setIsApplying] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<boolean>(false);
+
+  // Offscreen pixel buffers & tiled canvases at full image resolution
+  const sourceDataRef = useRef<{
+    width: number;
+    height: number;
+    rgba: Uint8ClampedArray;
+    originalCanvas: HTMLCanvasElement;
+    compositeCanvas: HTMLCanvasElement;
+  } | null>(null);
+  const initialAlphaRef = useRef<Uint8Array | null>(null);
+  const maskLayerRef = useRef<TiledAlphaMaskLayer | null>(null);
+
+  // Interactive gesture & cursor state
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const brushSnapshotRef = useRef<Map<number, Uint8Array> | null>(null);
+  const lastBrushPtRef = useRef<{ x: number; y: number } | null>(null);
+  const lassoPtsRef = useRef<Array<{ x: number; y: number }>>([]);
+  const panDragRef = useRef<{
+    kind: 'pan' | 'curtain';
+    startX: number;
+    startY: number;
+    basePanX: number;
+    basePanY: number;
+  } | null>(null);
+  const touchCursorRef = useRef<{
+    imgX: number;
+    imgY: number;
+    fingerX: number;
+    fingerY: number;
+    isTouch: boolean;
+  } | null>(null);
+  const pinchRef = useRef<{
+    startDist: number;
+    startMidX: number;
+    startMidY: number;
+    baseZoom: number;
+    basePanX: number;
+    basePanY: number;
+  } | null>(null);
+
+  const fitStage = useCallback((vpW: number, vpH: number, imgW: number, imgH: number) => {
+    const pad = vpW < 640 ? 24 : 56;
+    const scale = Math.max(
+      0.15,
+      Math.min(4, Math.min((vpW - pad * 2) / Math.max(1, imgW), (vpH - pad * 2) / Math.max(1, imgH))),
+    );
+    const rounded = Math.round(scale * 100) / 100;
+    setZoom(rounded);
+    setPan({
+      x: Math.round((vpW - imgW * rounded) / 2),
+      y: Math.round((vpH - imgH * rounded) / 2),
+    });
+  }, []);
+
+  // Rebuilds compositeCanvas cleanly from sourceDataRef + maskLayerRef + refinement
+  const syncCompositeCanvas = useCallback((nextRefinement: EdgeRefinementParams) => {
+    const src = sourceDataRef.current;
+    const layer = maskLayerRef.current;
+    if (!src || !layer) return;
+
+    const flatAlpha = flattenTiledMaskToAlpha(layer);
+    const outRgba = applyEdgeRefinementToRgba({
+      sourceRgba: src.rgba,
+      maskAlpha: flatAlpha,
+      width: src.width,
+      height: src.height,
+      refinement: nextRefinement,
+    });
+
+    const ctx = src.compositeCanvas.getContext('2d');
+    if (ctx) {
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(outRgba), src.width, src.height), 0, 0);
+    }
+    setRenderTick((n) => n + 1);
+  }, []);
+
+  // ResizeObserver for stage canvas
+  useEffect(() => {
+    if (!open) return;
+    const el = stageRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewport({ width: rect.width, height: rect.height });
+      }
+    };
+    update();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, [open]);
+
+  // Load original oriented bitmap & active cutout mask whenever modal opens
+  useEffect(() => {
+    if (!open || !inboxItem) {
+      sourceDataRef.current = null;
+      maskLayerRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoading(true);
+    setLoadError(false);
+    setHistory(createEmptyLabHistory());
+    setRefinement(DEFAULT_EDGE_REFINEMENT);
+    setCompareOpen(false);
+    setCurtainRatio(0.5);
+
+    const loadImages = async () => {
+      try {
+        const origBlob = inboxItem.orientedBlob ?? inboxItem.originalBlob;
+        const cutoutBlob = sticker?.cutoutBlob ?? origBlob;
+
+        const [origBmp, cutBmp] = await Promise.all([
+          createImageBitmap(origBlob, { imageOrientation: 'from-image' }),
+          createImageBitmap(cutoutBlob, { imageOrientation: 'from-image' }),
+        ]);
+
+        if (cancelled) {
+          origBmp.close();
+          cutBmp.close();
+          return;
+        }
+
+        const w = origBmp.width;
+        const h = origBmp.height;
+
+        const originalCanvas = document.createElement('canvas');
+        originalCanvas.width = w;
+        originalCanvas.height = h;
+        const oCtx = originalCanvas.getContext('2d');
+        if (!oCtx) throw new Error('2D context unavailable');
+        oCtx.drawImage(origBmp, 0, 0, w, h);
+        const origData = oCtx.getImageData(0, 0, w, h);
+
+        const maskCanvas = document.createElement('canvas');
+        maskCanvas.width = w;
+        maskCanvas.height = h;
+        const mCtx = maskCanvas.getContext('2d');
+        if (!mCtx) throw new Error('2D context unavailable');
+        mCtx.drawImage(cutBmp, 0, 0, w, h);
+        const cutData = mCtx.getImageData(0, 0, w, h);
+
+        origBmp.close();
+        cutBmp.close();
+
+        const alpha = new Uint8Array(w * h);
+        for (let i = 0; i < w * h; i += 1) {
+          alpha[i] = cutData.data[i * 4 + 3];
+        }
+
+        const compositeCanvas = document.createElement('canvas');
+        compositeCanvas.width = w;
+        compositeCanvas.height = h;
+
+        sourceDataRef.current = {
+          width: w,
+          height: h,
+          rgba: new Uint8ClampedArray(origData.data),
+          originalCanvas,
+          compositeCanvas,
+        };
+        initialAlphaRef.current = alpha;
+        maskLayerRef.current = createTiledMaskFromAlpha(w, h, alpha, LAB_TILE_SIZE);
+
+        syncCompositeCanvas(DEFAULT_EDGE_REFINEMENT);
+
+        const el = stageRef.current;
+        if (el) {
+          const r = el.getBoundingClientRect();
+          fitStage(r.width || 640, r.height || 480, w, h);
+        }
+      } catch (err) {
+        console.error('Failed to open Precision Cutout Lab:', err);
+        if (!cancelled) setLoadError(true);
+      } finally {
+        if (!cancelled) setIsLoading(false);
+      }
+    };
+
+    void loadImages();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, inboxItem, sticker, fitStage, syncCompositeCanvas]);
+
+  const handleUndo = useCallback(() => {
+    const layer = maskLayerRef.current;
+    if (!layer) return;
+    const res = undoLabHistoryStep(layer, history, refinement);
+    if (!res.applied) return;
+    setHistory(res.history);
+    setRefinement(res.refinement);
+    syncCompositeCanvas(res.refinement);
+  }, [history, refinement, syncCompositeCanvas]);
+
+  const handleRedo = useCallback(() => {
+    const layer = maskLayerRef.current;
+    if (!layer) return;
+    const res = redoLabHistoryStep(layer, history, refinement);
+    if (!res.applied) return;
+    setHistory(res.history);
+    setRefinement(res.refinement);
+    syncCompositeCanvas(res.refinement);
+  }, [history, refinement, syncCompositeCanvas]);
+
+  const handleResetMask = useCallback(() => {
+    const src = sourceDataRef.current;
+    const initial = initialAlphaRef.current;
+    const layer = maskLayerRef.current;
+    if (!src || !initial || !layer) return;
+
+    const snapshots = new Map<number, Uint8Array>();
+    for (let i = 0; i < layer.tiles.length; i += 1) {
+      snapshots.set(i, new Uint8Array(layer.tiles[i]));
+    }
+    const fresh = createTiledMaskFromAlpha(src.width, src.height, initial, LAB_TILE_SIZE);
+    for (let i = 0; i < layer.tiles.length; i += 1) {
+      layer.tiles[i] = fresh.tiles[i];
+    }
+    const diffs = captureTileDiffs(layer, snapshots);
+    setHistory((prev) =>
+      pushLabHistoryEntry(prev, {
+        kind: 'mask',
+        label: 'reset',
+        tileDiffs: diffs,
+      }),
+    );
+    setRefinement(DEFAULT_EDGE_REFINEMENT);
+    syncCompositeCanvas(DEFAULT_EDGE_REFINEMENT);
+  }, [syncCompositeCanvas]);
+
+  // Keyboard shortcuts (Ctrl+Z / Ctrl+Shift+Z / Esc)
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, handleUndo, handleRedo, onClose]);
+
+  // Draw stage viewport (checkerboard + After composite + optional Before split curtain + Pixel Grid >= 8x + Lasso + Offset Touch Reticle)
+  useEffect(() => {
+    void resolvedTheme;
+    if (!open) return;
+    const canvas = canvasRef.current;
+    const src = sourceDataRef.current;
+    if (!canvas) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const targetW = Math.max(1, Math.floor(viewport.width * dpr));
+    const targetH = Math.max(1, Math.floor(viewport.height * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewport.width, viewport.height);
+
+    if (!src) {
+      ctx.restore();
+      return;
+    }
+
+    const styles = getComputedStyle(document.documentElement);
+    const token = (name: string) => styles.getPropertyValue(name).trim();
+    const checkerA = token('--color-checker-a');
+    const checkerB = token('--color-checker-b');
+    const primaryColor = token('--color-primary');
+    const onPrimaryColor = token('--color-on-primary');
+    const dangerColor = token('--color-danger');
+    const gridStroke = token('--color-lab-grid');
+    const frameStroke = token('--color-lab-frame');
+    const lassoFill = token('--color-lab-lasso-fill');
+    const touchGuideColor = token('--color-lab-touch-guide');
+
+    const drawW = src.width * zoom;
+    const drawH = src.height * zoom;
+
+    // Transparency checkerboard inside image bounds
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(pan.x, pan.y, drawW, drawH);
+    ctx.clip();
+
+    const checkerPx = 12;
+    ctx.fillStyle = checkerA;
+    ctx.fillRect(pan.x, pan.y, drawW, drawH);
+    ctx.fillStyle = checkerB;
+    const startX = Math.max(0, Math.floor(pan.x / checkerPx) * checkerPx);
+    const startY = Math.max(0, Math.floor(pan.y / checkerPx) * checkerPx);
+    const endX = Math.min(viewport.width, pan.x + drawW);
+    const endY = Math.min(viewport.height, pan.y + drawH);
+    for (let y = startY; y < endY; y += checkerPx) {
+      const rowEven = Math.round(y / checkerPx) % 2 === 0;
+      for (let x = startX; x < endX; x += checkerPx) {
+        const colEven = Math.round(x / checkerPx) % 2 === 0;
+        if (rowEven !== colEven) {
+          ctx.fillRect(x, y, checkerPx, checkerPx);
+        }
+      }
+    }
+
+    ctx.imageSmoothingEnabled = zoom < 4;
+
+    if (compareOpen) {
+      const splitX = Math.max(pan.x, Math.min(pan.x + drawW, viewport.width * curtainRatio));
+      // Left side = Original ("Before")
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, splitX, viewport.height);
+      ctx.clip();
+      ctx.drawImage(src.originalCanvas, pan.x, pan.y, drawW, drawH);
+      ctx.restore();
+
+      // Right side = Edited Cutout ("After")
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(splitX, 0, viewport.width - splitX, viewport.height);
+      ctx.clip();
+      ctx.drawImage(src.compositeCanvas, pan.x, pan.y, drawW, drawH);
+      ctx.restore();
+    } else {
+      ctx.drawImage(src.compositeCanvas, pan.x, pan.y, drawW, drawH);
+    }
+
+    // Crisp Pixel Grid when zoom >= 800% (zoom >= 8)
+    if (zoom >= 8) {
+      const visibleMinX = Math.max(0, Math.floor(-pan.x / zoom));
+      const visibleMaxX = Math.min(src.width, Math.ceil((viewport.width - pan.x) / zoom));
+      const visibleMinY = Math.max(0, Math.floor(-pan.y / zoom));
+      const visibleMaxY = Math.min(src.height, Math.ceil((viewport.height - pan.y) / zoom));
+
+      ctx.strokeStyle = gridStroke;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let ix = visibleMinX; ix <= visibleMaxX; ix += 1) {
+        const sx = Math.round(pan.x + ix * zoom) + 0.5;
+        ctx.moveTo(sx, pan.y + visibleMinY * zoom);
+        ctx.lineTo(sx, pan.y + visibleMaxY * zoom);
+      }
+      for (let iy = visibleMinY; iy <= visibleMaxY; iy += 1) {
+        const sy = Math.round(pan.y + iy * zoom) + 0.5;
+        ctx.moveTo(pan.x + visibleMinX * zoom, sy);
+        ctx.lineTo(pan.x + visibleMaxX * zoom, sy);
+      }
+      ctx.stroke();
+    }
+
+    // Active Lasso Marquee
+    if (lassoPtsRef.current.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = primaryColor;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 4]);
+      ctx.fillStyle = lassoFill;
+      ctx.beginPath();
+      for (let i = 0; i < lassoPtsRef.current.length; i += 1) {
+        const sx = pan.x + lassoPtsRef.current[i].x * zoom;
+        const sy = pan.y + lassoPtsRef.current[i].y * zoom;
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore();
+
+    // Image frame outline
+    ctx.strokeStyle = frameStroke;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(pan.x, pan.y, drawW, drawH);
+
+    // Split Curtain Handle Overlay
+    if (compareOpen) {
+      const splitX = Math.max(24, Math.min(viewport.width - 24, viewport.width * curtainRatio));
+      ctx.save();
+      ctx.strokeStyle = primaryColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(splitX, 0);
+      ctx.lineTo(splitX, viewport.height);
+      ctx.stroke();
+
+      ctx.fillStyle = primaryColor;
+      ctx.beginPath();
+      ctx.arc(splitX, viewport.height / 2, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = onPrimaryColor;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(splitX - 6, viewport.height / 2);
+      ctx.lineTo(splitX + 6, viewport.height / 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Precision Reticle & Touch Offset Cursor
+    const cursor = touchCursorRef.current;
+    if (cursor && (tool === 'erase' || tool === 'restore' || tool === 'wand' || tool === 'color-range')) {
+      const sx = pan.x + cursor.imgX * zoom;
+      const sy = pan.y + cursor.imgY * zoom;
+
+      ctx.save();
+      if (cursor.isTouch) {
+        ctx.strokeStyle = touchGuideColor;
+        ctx.setLineDash([3, 3]);
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cursor.fingerX, cursor.fingerY);
+        ctx.lineTo(sx, sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      if (tool === 'erase' || tool === 'restore') {
+        const radiusScreen = Math.max(4, (brushSize * 0.5) * zoom);
+        ctx.strokeStyle = tool === 'erase' ? dangerColor : primaryColor;
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.arc(sx, sy, radiusScreen, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = primaryColor;
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.moveTo(sx - 9, sy);
+        ctx.lineTo(sx + 9, sy);
+        ctx.moveTo(sx, sy - 9);
+        ctx.lineTo(sx, sy + 9);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }, [open, viewport, zoom, pan, compareOpen, curtainRatio, tool, brushSize, renderTick, resolvedTheme]);
+
+  const stageToImageCoords = useCallback(
+    (clientX: number, clientY: number, isTouch: boolean): { imgX: number; imgY: number; fingerX: number; fingerY: number } => {
+      const canvas = canvasRef.current;
+      if (!canvas) return { imgX: 0, imgY: 0, fingerX: 0, fingerY: 0 };
+      const rect = canvas.getBoundingClientRect();
+      const fingerX = clientX - rect.left;
+      const fingerY = clientY - rect.top;
+      // Offset cursor vertically on touch devices so fingertips never obscure pixel edits
+      const targetScreenY = isTouch ? fingerY - 42 : fingerY;
+      return {
+        imgX: (fingerX - pan.x) / zoom,
+        imgY: (targetScreenY - pan.y) / zoom,
+        fingerX,
+        fingerY,
+      };
+    },
+    [pan, zoom],
+  );
+
+  const effectiveMode = useMemo<'erase' | 'restore'>(() => {
+    if (tool === 'erase') return 'erase';
+    if (tool === 'restore') return 'restore';
+    return subMode;
+  }, [tool, subMode]);
+
+  const handlePointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    const src = sourceDataRef.current;
+    const layer = maskLayerRef.current;
+    if (!src || !layer) return;
+
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+    activePointersRef.current.set(e.pointerId, { x: localX, y: localY });
+
+    // Two-finger pinch zoom & pan
+    if (activePointersRef.current.size === 2) {
+      brushSnapshotRef.current = null;
+      lastBrushPtRef.current = null;
+      lassoPtsRef.current = [];
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      pinchRef.current = {
+        startDist: dist,
+        startMidX: (pts[0].x + pts[1].x) / 2,
+        startMidY: (pts[0].y + pts[1].y) / 2,
+        baseZoom: zoom,
+        basePanX: pan.x,
+        basePanY: pan.y,
+      };
+      return;
+    }
+
+    if (activePointersRef.current.size > 2) return;
+
+    // Split curtain drag handle check
+    if (compareOpen) {
+      const splitX = Math.max(24, Math.min(viewport.width - 24, viewport.width * curtainRatio));
+      if (Math.abs(localX - splitX) <= 24) {
+        panDragRef.current = {
+          kind: 'curtain',
+          startX: e.clientX,
+          startY: e.clientY,
+          basePanX: pan.x,
+          basePanY: pan.y,
+        };
+        return;
+      }
+    }
+
+    // Middle click or Alt+drag pans viewport
+    if (e.button === 1 || e.altKey) {
+      panDragRef.current = {
+        kind: 'pan',
+        startX: e.clientX,
+        startY: e.clientY,
+        basePanX: pan.x,
+        basePanY: pan.y,
+      };
+      return;
+    }
+
+    const isTouch = e.pointerType === 'touch';
+    const pt = stageToImageCoords(e.clientX, e.clientY, isTouch);
+    touchCursorRef.current = { ...pt, isTouch };
+
+    if (tool === 'erase' || tool === 'restore') {
+      const snapshots = new Map<number, Uint8Array>();
+      brushSnapshotRef.current = snapshots;
+      lastBrushPtRef.current = { x: pt.imgX, y: pt.imgY };
+      applyBrushSegmentToTiledMask({
+        layer,
+        x0: pt.imgX,
+        y0: pt.imgY,
+        x1: pt.imgX,
+        y1: pt.imgY,
+        radiusPx: brushSize / 2,
+        hardness: hardness / 100,
+        mode: effectiveMode,
+        prevSnapshots: snapshots,
+      });
+      syncCompositeCanvas(refinement);
+      return;
+    }
+
+    if (tool === 'wand') {
+      const diffs = applyMagicWandToTiledMask({
+        layer,
+        sourceRgba: src.rgba,
+        seedX: pt.imgX,
+        seedY: pt.imgY,
+        tolerance,
+        mode: effectiveMode,
+      });
+      if (diffs.length > 0) {
+        setHistory((prev) =>
+          pushLabHistoryEntry(prev, {
+            kind: 'mask',
+            label: 'wand',
+            tileDiffs: diffs,
+          }),
+        );
+        syncCompositeCanvas(refinement);
+      }
+      return;
+    }
+
+    if (tool === 'color-range') {
+      const ix = Math.max(0, Math.min(src.width - 1, Math.floor(pt.imgX)));
+      const iy = Math.max(0, Math.min(src.height - 1, Math.floor(pt.imgY)));
+      const idx4 = (iy * src.width + ix) * 4;
+      const targetRgb: readonly [number, number, number] = [
+        src.rgba[idx4],
+        src.rgba[idx4 + 1],
+        src.rgba[idx4 + 2],
+      ];
+      const diffs = applyColorRangeToTiledMask({
+        layer,
+        sourceRgba: src.rgba,
+        targetRgb,
+        tolerance,
+        mode: effectiveMode,
+      });
+      if (diffs.length > 0) {
+        setHistory((prev) =>
+          pushLabHistoryEntry(prev, {
+            kind: 'mask',
+            label: 'color-range',
+            tileDiffs: diffs,
+          }),
+        );
+        syncCompositeCanvas(refinement);
+      }
+      return;
+    }
+
+    if (tool === 'lasso') {
+      lassoPtsRef.current = [{ x: pt.imgX, y: pt.imgY }];
+      setRenderTick((n) => n + 1);
+    }
+  };
+
+  const handlePointerMove = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    const src = sourceDataRef.current;
+    const layer = maskLayerRef.current;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const localX = e.clientX - rect.left;
+    const localY = e.clientY - rect.top;
+
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: localX, y: localY });
+    }
+
+    // Active 2-finger pinch zoom & pan
+    if (pinchRef.current && activePointersRef.current.size === 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const ratio = dist / pinchRef.current.startDist;
+      const nextZoom = Math.max(0.25, Math.min(32, Math.round(pinchRef.current.baseZoom * ratio * 100) / 100));
+      const factor = nextZoom / pinchRef.current.baseZoom;
+      setZoom(nextZoom);
+      setPan({
+        x: midX - (pinchRef.current.startMidX - pinchRef.current.basePanX) * factor,
+        y: midY - (pinchRef.current.startMidY - pinchRef.current.basePanY) * factor,
+      });
+      return;
+    }
+
+    if (panDragRef.current?.kind === 'curtain') {
+      const nextRatio = Math.max(0.05, Math.min(0.95, localX / Math.max(1, viewport.width)));
+      setCurtainRatio(nextRatio);
+      return;
+    }
+
+    if (panDragRef.current?.kind === 'pan') {
+      setPan({
+        x: panDragRef.current.basePanX + (e.clientX - panDragRef.current.startX),
+        y: panDragRef.current.basePanY + (e.clientY - panDragRef.current.startY),
+      });
+      return;
+    }
+
+    const isTouch = e.pointerType === 'touch';
+    const pt = stageToImageCoords(e.clientX, e.clientY, isTouch);
+    touchCursorRef.current = { ...pt, isTouch };
+
+    if (!src || !layer) {
+      setRenderTick((n) => n + 1);
+      return;
+    }
+
+    if ((tool === 'erase' || tool === 'restore') && brushSnapshotRef.current && lastBrushPtRef.current) {
+      applyBrushSegmentToTiledMask({
+        layer,
+        x0: lastBrushPtRef.current.x,
+        y0: lastBrushPtRef.current.y,
+        x1: pt.imgX,
+        y1: pt.imgY,
+        radiusPx: brushSize / 2,
+        hardness: hardness / 100,
+        mode: effectiveMode,
+        prevSnapshots: brushSnapshotRef.current,
+      });
+      lastBrushPtRef.current = { x: pt.imgX, y: pt.imgY };
+      syncCompositeCanvas(refinement);
+      return;
+    }
+
+    if (tool === 'lasso' && lassoPtsRef.current.length > 0) {
+      const last = lassoPtsRef.current[lassoPtsRef.current.length - 1];
+      if (Math.hypot(pt.imgX - last.x, pt.imgY - last.y) >= 1.5 / Math.max(0.25, zoom)) {
+        lassoPtsRef.current.push({ x: pt.imgX, y: pt.imgY });
+      }
+      setRenderTick((n) => n + 1);
+      return;
+    }
+
+    setRenderTick((n) => n + 1);
+  };
+
+  const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (activePointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+
+    panDragRef.current = null;
+
+    const layer = maskLayerRef.current;
+    if (layer && brushSnapshotRef.current) {
+      const diffs = captureTileDiffs(layer, brushSnapshotRef.current);
+      if (diffs.length > 0) {
+        setHistory((prev) =>
+          pushLabHistoryEntry(prev, {
+            kind: 'mask',
+            label: effectiveMode,
+            tileDiffs: diffs,
+          }),
+        );
+      }
+      brushSnapshotRef.current = null;
+      lastBrushPtRef.current = null;
+    }
+
+    if (layer && tool === 'lasso' && lassoPtsRef.current.length >= 3) {
+      const pts = [...lassoPtsRef.current];
+      lassoPtsRef.current = [];
+      const diffs = applyLassoToTiledMask({
+        layer,
+        points: pts,
+        mode: effectiveMode,
+      });
+      if (diffs.length > 0) {
+        setHistory((prev) =>
+          pushLabHistoryEntry(prev, {
+            kind: 'mask',
+            label: 'lasso',
+            tileDiffs: diffs,
+          }),
+        );
+        syncCompositeCanvas(refinement);
+      } else {
+        setRenderTick((n) => n + 1);
+      }
+    } else {
+      lassoPtsRef.current = [];
+    }
+
+    if (e.pointerType === 'touch') {
+      touchCursorRef.current = null;
+      setRenderTick((n) => n + 1);
+    }
+  };
+
+  const handleWheel = (e: ReactWheelEvent<HTMLCanvasElement>) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.25 : 0.8;
+    const nextZoom = Math.max(0.25, Math.min(32, Math.round(zoom * factor * 100) / 100));
+    const ratio = nextZoom / zoom;
+    setZoom(nextZoom);
+    setPan({
+      x: cx - (cx - pan.x) * ratio,
+      y: cy - (cy - pan.y) * ratio,
+    });
+  };
+
+  const applyZoomPreset = (value: number) => {
+    const src = sourceDataRef.current;
+    if (!src) return;
+    if (value < 0) {
+      fitStage(viewport.width, viewport.height, src.width, src.height);
+      return;
+    }
+    const cx = viewport.width / 2;
+    const cy = viewport.height / 2;
+    const nextZoom = Math.max(0.25, Math.min(32, value));
+    const ratio = nextZoom / zoom;
+    setZoom(nextZoom);
+    setPan({
+      x: cx - (cx - pan.x) * ratio,
+      y: cy - (cy - pan.y) * ratio,
+    });
+  };
+
+  const updateRefinement = (patch: Partial<EdgeRefinementParams>) => {
+    const next: EdgeRefinementParams = { ...refinement, ...patch };
+    setHistory((prev) =>
+      pushLabHistoryEntry(prev, {
+        kind: 'refinement',
+        label: 'refine',
+        tileDiffs: [],
+        refinementBefore: refinement,
+        refinementAfter: next,
+      }),
+    );
+    setRefinement(next);
+    syncCompositeCanvas(next);
+  };
+
+  const handleApplyCutout = async () => {
+    const src = sourceDataRef.current;
+    if (!inboxItem || !src) return;
+    setIsApplying(true);
+    try {
+      const cutoutBlob = await new Promise<Blob>((resolve, reject) => {
+        src.compositeCanvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Failed to encode PNG'))),
+          'image/png',
+        );
+      });
+
+      const thumbScale = Math.min(1, 256 / Math.max(src.width, src.height));
+      const tCanvas = document.createElement('canvas');
+      tCanvas.width = Math.max(1, Math.round(src.width * thumbScale));
+      tCanvas.height = Math.max(1, Math.round(src.height * thumbScale));
+      const tCtx = tCanvas.getContext('2d');
+      if (tCtx) {
+        tCtx.drawImage(src.compositeCanvas, 0, 0, tCanvas.width, tCanvas.height);
+      }
+      const thumbnailBlob = await new Promise<Blob>((resolve, reject) => {
+        tCanvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Failed to encode thumbnail'))),
+          'image/png',
+        );
+      });
+
+      await onApply({
+        inboxId: inboxItem.id,
+        cutoutBlob,
+        thumbnailBlob,
+        width: src.width,
+        height: src.height,
+      });
+      onClose();
+    } finally {
+      setIsApplying(false);
+    }
+  };
+
+  if (!open || !inboxItem) return null;
+
+  const zoomPct = Math.round(zoom * 100);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={t.studio.cutoutLabTitle}
+      data-testid="cutout-lab-modal"
+      data-zoom-pct={zoomPct}
+      data-undo-count={history.undoStack.length}
+      data-redo-count={history.redoStack.length}
+      data-tool={tool}
+      className="fixed inset-0 z-50 flex flex-col bg-[var(--color-bg)]"
+    >
+      {/* Top Bar */}
+      <header className="theme-surface shrink-0 pt-safe border-b border-[var(--color-border)] bg-[var(--color-surface)]">
+        <div className="h-14 px-3 sm:px-4 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onClose}
+            aria-label={t.studio.closeDialog}
+            data-testid="lab-close-button"
+            className="min-w-[44px] px-2.5"
+          >
+            <IconClose size={18} />
+          </Button>
+          <div className="min-w-0">
+            <h2 className="text-sm font-bold text-[var(--color-text)] truncate">
+              {t.studio.cutoutLabTitle}
+            </h2>
+            <p className="hidden sm:block text-xs text-[var(--color-text-muted)] truncate">
+              {t.studio.cutoutLabSubtitle}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleUndo}
+            disabled={history.undoStack.length === 0}
+            aria-label={t.studio.labUndoAction}
+            data-testid="lab-undo-button"
+            className="px-2.5"
+          >
+            <IconUndo size={16} />
+            <span className="hidden md:inline">{t.studio.labUndoAction}</span>
+            {history.undoStack.length > 0 && (
+              <span className="tabular-nums text-[11px] text-[var(--color-text-muted)]">
+                ({history.undoStack.length})
+              </span>
+            )}
+          </Button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleRedo}
+            disabled={history.redoStack.length === 0}
+            aria-label={t.studio.labRedoAction}
+            data-testid="lab-redo-button"
+            className="px-2.5"
+          >
+            <IconRedo size={16} />
+            <span className="hidden md:inline">{t.studio.labRedoAction}</span>
+          </Button>
+
+          <button
+            type="button"
+            onClick={() => setCompareOpen((v) => !v)}
+            aria-pressed={compareOpen}
+            data-testid="lab-compare-toggle"
+            className={`min-h-[44px] px-2.5 inline-flex items-center gap-1.5 rounded-[14px] border text-xs font-semibold cursor-pointer active:scale-[0.97] transition-[color,background-color,border-color,transform] duration-200 ${
+              compareOpen
+                ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                : 'border-[var(--color-border)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-2)] text-[var(--color-text)]'
+            }`}
+          >
+            <ArrowLeftRight className="w-4 h-4 shrink-0" />
+            <span className="hidden sm:inline">
+              {t.studio.labBeforeLabel}/{t.studio.labAfterLabel}
+            </span>
+          </button>
+
+          <Button
+            variant="primary"
+            size="sm"
+            loading={isApplying}
+            disabled={isApplying || isLoading || loadError}
+            onClick={() => void handleApplyCutout()}
+            data-testid="lab-apply-button"
+            className="px-3 sm:px-4"
+          >
+            {t.studio.labApplyAction}
+          </Button>
+        </div>
+        </div>
+      </header>
+
+      {/* Main Lab Workspace */}
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
+        {/* Stage Canvas */}
+        <div
+          ref={stageRef}
+          className="stage-workspace relative flex-1 min-h-0 overflow-hidden bg-[var(--color-workspace)]"
+        >
+          <canvas
+            ref={canvasRef}
+            data-testid="lab-canvas"
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerUp}
+            onWheel={handleWheel}
+            className="block w-full h-full touch-none cursor-crosshair"
+          />
+
+          {/* Loading & Friendly Error States */}
+          {isLoading && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center p-4 pointer-events-none">
+              <div className="frosted-panel rounded-[20px] border border-[var(--color-border)] px-5 py-3.5 shadow-[var(--shadow-elevated)] inline-flex items-center gap-3">
+                <ProgressRing value={65} size={32} showLabel={false} />
+                <span className="text-sm font-semibold text-[var(--color-text)]">
+                  {t.studio.stateProcessing}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {loadError && !isLoading && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center p-4">
+              <div
+                role="alert"
+                className="max-w-sm w-full rounded-[20px] border border-[var(--color-danger)] bg-[var(--color-surface)] p-5 shadow-[var(--shadow-elevated)] text-center flex flex-col items-center gap-3"
+              >
+                <p className="text-sm font-semibold text-[var(--color-danger)]">
+                  {t.system.cutoutErrorNotice}
+                </p>
+                <Button variant="secondary" size="sm" onClick={onClose}>
+                  {t.studio.closeDialog}
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* Before / After Labels when curtain active */}
+          {compareOpen && (
+            <div className="pointer-events-none absolute top-3 inset-x-3 flex justify-between text-xs font-bold">
+              <span className="px-2.5 py-1 rounded-[10px] bg-[var(--color-slate)] text-[var(--color-on-slate)] shadow-[var(--shadow-subtle)]">
+                {t.studio.labBeforeLabel}
+              </span>
+              <span className="px-2.5 py-1 rounded-[10px] bg-[var(--color-primary)] text-[var(--color-on-primary)] shadow-[var(--shadow-subtle)]">
+                {t.studio.labAfterLabel}
+              </span>
+            </div>
+          )}
+
+          {/* Pixel grid badge */}
+          {zoom >= 8 && (
+            <span
+              data-testid="lab-pixel-grid-badge"
+              className="pointer-events-none absolute top-3 start-3 px-2.5 py-1 rounded-[10px] frosted-panel border border-[var(--color-border)] text-xs font-semibold tabular-nums text-[var(--color-primary)] shadow-[var(--shadow-subtle)]"
+            >
+              {t.studio.labPixelGridLabel} · {zoomPct}%
+            </span>
+          )}
+
+          {/* Zoom Bar up to 3200% */}
+          <div className="absolute bottom-2.5 start-2.5 z-10 inline-flex items-center gap-1 p-1 rounded-[14px] frosted-panel border border-[var(--color-border)] shadow-[var(--shadow-subtle)] max-w-[calc(100%-1.25rem)] overflow-x-auto">
+            {ZOOM_PRESETS.map((p) => {
+              const active = p.value > 0 && Math.abs(zoom - p.value) < 0.05;
+              return (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => applyZoomPreset(p.value)}
+                  data-testid={`lab-zoom-${p.value < 0 ? 'fit' : `${p.value * 100}`}`}
+                  className={`min-h-[44px] px-2.5 rounded-[10px] text-xs font-semibold tabular-nums cursor-pointer whitespace-nowrap active:scale-95 transition-[color,background-color,transform] duration-200 ${
+                    active
+                      ? 'bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                      : 'text-[var(--color-text)] hover:bg-[var(--color-hover-bg)]'
+                  }`}
+                >
+                  {p.label === 'Fit' ? t.studio.zoomFit : p.label}
+                </button>
+              );
+            })}
+            <span className="px-2 text-xs font-bold tabular-nums text-[var(--color-text-muted)]">
+              {zoomPct}%
+            </span>
+          </div>
+        </div>
+
+        {/* Tool & Edge Refinement Sidebar / Bottom Dock */}
+        <aside className="theme-surface shrink-0 w-full lg:w-[380px] max-h-[44vh] lg:max-h-none overflow-y-auto border-t lg:border-t-0 lg:border-s border-[var(--color-border)] bg-[var(--color-surface)] p-3 sm:p-4 pb-safe flex flex-col gap-3">
+          {/* 5 Precision Tools */}
+          <div className="grid grid-cols-5 gap-1.5">
+            {(
+              [
+                { id: 'erase', label: t.studio.labToolErase, renderIcon: () => <Eraser className="w-4 h-4 shrink-0" /> },
+                { id: 'restore', label: t.studio.labToolRestore, renderIcon: () => <Brush className="w-4 h-4 shrink-0" /> },
+                { id: 'wand', label: t.studio.labToolWand, renderIcon: () => <IconWand size={16} /> },
+                { id: 'color-range', label: t.studio.labToolColorRange, renderIcon: () => <Pipette className="w-4 h-4 shrink-0" /> },
+                { id: 'lasso', label: t.studio.labToolLasso, renderIcon: () => <Lasso className="w-4 h-4 shrink-0" /> },
+              ] as const
+            ).map((item) => {
+              const active = tool === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTool(item.id)}
+                  aria-pressed={active}
+                  data-testid={`lab-tool-${item.id}`}
+                  className={`min-h-[54px] px-1 py-1.5 rounded-[14px] border flex flex-col items-center justify-center gap-1 text-[11px] leading-tight font-semibold active:scale-[0.97] transition-[color,background-color,border-color,transform] duration-200 cursor-pointer ${
+                    active
+                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:border-[var(--color-primary)]/40'
+                  }`}
+                >
+                  {item.renderIcon()}
+                  <span className="text-center max-w-full truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Sub-mode for Wand / Color-Range / Lasso */}
+          {(tool === 'wand' || tool === 'color-range' || tool === 'lasso') && (
+            <SegmentedControl<'erase' | 'restore'>
+              fullWidth
+              size="sm"
+              ariaLabel={t.studio.cutoutLabTitle}
+              value={subMode}
+              onChange={setSubMode}
+              options={[
+                { id: 'erase', label: t.studio.labToolErase },
+                { id: 'restore', label: t.studio.labToolRestore },
+              ]}
+            />
+          )}
+
+          {/* Brush Parameters */}
+          {(tool === 'erase' || tool === 'restore') && (
+            <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface-2)] p-3 flex flex-col gap-2">
+              <Slider
+                label={t.studio.labBrushSizeLabel}
+                value={brushSize}
+                min={2}
+                max={140}
+                valueSuffix="px"
+                onChangeValue={(v) => setBrushSize(Math.round(v))}
+                testId="lab-brush-size-slider"
+              />
+              <Slider
+                label={t.studio.labHardnessLabel}
+                value={hardness}
+                min={10}
+                max={100}
+                valueSuffix="%"
+                onChangeValue={(v) => setHardness(Math.round(v))}
+              />
+            </div>
+          )}
+
+          {/* Tolerance for Wand / Color Range */}
+          {(tool === 'wand' || tool === 'color-range') && (
+            <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface-2)] p-3 flex flex-col gap-2">
+              <Slider
+                label={t.studio.labToleranceLabel}
+                value={tolerance}
+                min={4}
+                max={90}
+                onChangeValue={(v) => setTolerance(Math.round(v))}
+                testId="lab-tolerance-slider"
+              />
+            </div>
+          )}
+
+          {/* Edge Refinement Accordion */}
+          <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface-2)] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowRefinePanel((v) => !v)}
+              data-testid="lab-refine-toggle"
+              className="w-full min-h-[44px] px-3 flex items-center justify-between text-xs font-semibold text-[var(--color-text)] hover:bg-[var(--color-hover-bg)] active:scale-[0.99] cursor-pointer transition-[background-color,transform] duration-200"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--color-primary)]" />
+                {t.studio.labFeatherLabel} / {t.studio.labShiftLabel} / {t.studio.labDefringeLabel}
+              </span>
+              <Sparkles className="w-3.5 h-3.5 text-[var(--color-primary)]" />
+            </button>
+
+            {showRefinePanel && (
+              <div className="px-3 pb-3 pt-2 flex flex-col gap-2 border-t border-[var(--color-border)]">
+                <Slider
+                  label={t.studio.labFeatherLabel}
+                  value={refinement.featherPx}
+                  min={0}
+                  max={8}
+                  step={1}
+                  valueSuffix="px"
+                  onChangeValue={(v) => updateRefinement({ featherPx: Math.round(v) })}
+                  testId="lab-feather-slider"
+                />
+                <Slider
+                  label={t.studio.labShiftLabel}
+                  value={refinement.shiftPx}
+                  min={-5}
+                  max={5}
+                  step={1}
+                  valueSuffix="px"
+                  onChangeValue={(v) => updateRefinement({ shiftPx: Math.round(v) })}
+                  testId="lab-shift-slider"
+                />
+                <Slider
+                  label={t.studio.labDefringeLabel}
+                  value={refinement.defringePct}
+                  min={0}
+                  max={100}
+                  step={5}
+                  valueSuffix="%"
+                  onChangeValue={(v) => updateRefinement({ defringePct: Math.round(v) })}
+                  testId="lab-defringe-slider"
+                />
+              </div>
+            )}
+          </div>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            fullWidth
+            onClick={handleResetMask}
+            data-testid="lab-reset-mask-button"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {t.studio.labResetMaskAction}
+          </Button>
+        </aside>
+      </div>
+    </div>
+  );
+}
