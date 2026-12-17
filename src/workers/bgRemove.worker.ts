@@ -8,6 +8,7 @@ import {
   aggregateFileDownloadProgress,
   detectHasTransparency,
   extractAlphaFromModelData,
+  extractForegroundSalientFast,
   polishStickerAlphaMask,
   removeUniformBackgroundFast,
   resolveCutoutWorkerConfig,
@@ -585,37 +586,76 @@ self.addEventListener('message', async (event: MessageEvent<BgRemoveWorkerReques
 
     // 3. Full AI segmentation path for photo / complex backgrounds
     if (!compositedRgba) {
-      let maskAlpha: Uint8Array;
-      let maskWidth: number;
-      let maskHeight: number;
+      const timeoutMs = isPhone ? 14000 : 22000;
+      const withTimeout = <T,>(promise: Promise<T>, label: string): Promise<T> =>
+        new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+          promise.then(
+            (v) => {
+              clearTimeout(timer);
+              resolve(v);
+            },
+            (err) => {
+              clearTimeout(timer);
+              reject(err);
+            },
+          );
+        });
+
+      let maskAlpha: Uint8Array | null = null;
+      let maskWidth = decoded.width;
+      let maskHeight = decoded.height;
 
       try {
-        const res = await runTransformersEngine(requestId, decoded.inferenceBlob, decoded, isPhone);
+        const res = await withTimeout(
+          runTransformersEngine(requestId, decoded.inferenceBlob, decoded, isPhone),
+          'Transformers RMBG-1.4',
+        );
         maskAlpha = res.alpha;
         maskWidth = res.maskWidth;
         maskHeight = res.maskHeight;
       } catch (primaryErr) {
         console.warn('Primary background removal engine failed, switching to fallback:', primaryErr);
         engineUsed = 'imgly-isnet-fp16';
-        const fallbackRes = await runImglyFallbackEngine(requestId, decoded.inferenceBlob, isPhone);
-        maskAlpha = fallbackRes.alpha;
-        maskWidth = fallbackRes.maskWidth;
-        maskHeight = fallbackRes.maskHeight;
+        try {
+          const fallbackRes = await withTimeout(
+            runImglyFallbackEngine(requestId, decoded.inferenceBlob, isPhone),
+            'Imgly ISNet',
+          );
+          maskAlpha = fallbackRes.alpha;
+          maskWidth = fallbackRes.maskWidth;
+          maskHeight = fallbackRes.maskHeight;
+        } catch (fallbackErr) {
+          console.warn('Remote fallback failed/timed out, using local salient foreground extractor:', fallbackErr);
+          const localSalient = extractForegroundSalientFast(decoded.rgba, decoded.width, decoded.height);
+          if (localSalient) {
+            emitProgress(requestId, 'processing', engineUsed, 96);
+            compositedRgba = localSalient.rgba;
+          } else {
+            throw fallbackErr;
+          }
+        }
       }
 
-      const upscaledAlpha = upscaleAlphaMaskBilinear(
-        maskAlpha,
-        maskWidth,
-        maskHeight,
-        decoded.width,
-        decoded.height,
-      );
-      compositedRgba = polishStickerAlphaMask(
-        upscaledAlpha,
-        decoded.rgba,
-        decoded.width,
-        decoded.height,
-      ).rgba;
+      if (!compositedRgba && maskAlpha) {
+        const upscaledAlpha = upscaleAlphaMaskBilinear(
+          maskAlpha,
+          maskWidth,
+          maskHeight,
+          decoded.width,
+          decoded.height,
+        );
+        compositedRgba = polishStickerAlphaMask(
+          upscaledAlpha,
+          decoded.rgba,
+          decoded.width,
+          decoded.height,
+        ).rgba;
+      }
+    }
+
+    if (!compositedRgba) {
+      throw new Error('Background removal produced an empty result');
     }
 
     const { cutoutBlob, thumbnailBlob } = await encodeRgbaToPngAndThumb(

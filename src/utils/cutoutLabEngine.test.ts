@@ -9,6 +9,7 @@ import {
   applyEdgeRefinementToRgba,
   applyLassoToTiledMask,
   applyMagicWandToTiledMask,
+  applySmartBrushSegmentToTiledMask,
   captureTileDiffs,
   createEmptyLabHistory,
   createTiledMaskFromAlpha,
@@ -232,4 +233,39 @@ test('edge refinement supports shift, feather, and defringe halo decontamination
   const fringeIdx4 = (3 * w + 5) * 4;
   // White fringe pixel should shift sharply toward red interior color
   assert.ok(out[fringeIdx4] > out[fringeIdx4 + 1] + 100);
+});
+
+test('smart-erase brush clears matching backdrop while sparing contrasting subject', () => {
+  const w = 16;
+  const h = 16;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const p4 = (y * w + x) * 4;
+      const inSubject = x >= 8;
+      rgba[p4] = inSubject ? 220 : 244;
+      rgba[p4 + 1] = inSubject ? 30 : 246;
+      rgba[p4 + 2] = inSubject ? 30 : 248;
+      rgba[p4 + 3] = 255;
+    }
+  }
+  const layer = createTiledMaskFromAlpha(w, h, new Uint8Array(w * h).fill(255));
+  applySmartBrushSegmentToTiledMask({
+    layer,
+    sourceRgba: rgba,
+    targetRgb: [244, 246, 248],
+    x0: 7,
+    y0: 8,
+    x1: 7,
+    y1: 8,
+    radiusPx: 5,
+    hardness: 0.9,
+    tolerance: 26,
+    mode: 'erase',
+  });
+
+  // Left side backdrop inside brush radius must be erased cleanly
+  assert.equal(getLayerPixelAlpha(layer, 5, 8), 0);
+  // Right side red foreground inside the exact same brush circle stays untouched
+  assert.equal(getLayerPixelAlpha(layer, 9, 8), 255);
 });

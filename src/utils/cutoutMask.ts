@@ -356,9 +356,75 @@ export function polishStickerAlphaMask(
 }
 
 /**
- * Fast border-connected solid/uniform background remover (< 60ms) for drawings, logos,
- * product shots on paper/white, and digital illustrations.
- * When `requireCleanBorder` is true, returns null if the image border has textured/photo scenery.
+ * Computes median RGB color in a rectangular pixel region (ignoring already-transparent pixels).
+ */
+function sampleRegionMedianRgb(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): readonly [number, number, number] | null {
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const sx0 = Math.max(0, Math.floor(x0));
+  const sy0 = Math.max(0, Math.floor(y0));
+  const sx1 = Math.min(width - 1, Math.floor(x1));
+  const sy1 = Math.min(height - 1, Math.floor(y1));
+  const stepX = Math.max(1, Math.floor((sx1 - sx0 + 1) / 10));
+  const stepY = Math.max(1, Math.floor((sy1 - sy0 + 1) / 10));
+
+  for (let y = sy0; y <= sy1; y += stepY) {
+    for (let x = sx0; x <= sx1; x += stepX) {
+      const p4 = (y * width + x) * 4;
+      if (rgba[p4 + 3] < 200) continue;
+      rs.push(rgba[p4]);
+      gs.push(rgba[p4 + 1]);
+      bs.push(rgba[p4 + 2]);
+    }
+  }
+  if (rs.length === 0) return null;
+  rs.sort((a, b) => a - b);
+  gs.sort((a, b) => a - b);
+  bs.sort((a, b) => a - b);
+  const mid = Math.floor(rs.length / 2);
+  return [rs[mid], gs[mid], bs[mid]];
+}
+
+/**
+ * Shadow-tolerant chroma + luminance distance:
+ * Shadows on white/neutral paper or solid desks shift RGB brightness uniformly without changing hue,
+ * whereas actual foreground stickers differ in chroma (R-G, G-B, B-R).
+ */
+function shadowTolerantColorDist(
+  r: number,
+  g: number,
+  b: number,
+  bgR: number,
+  bgG: number,
+  bgB: number,
+): number {
+  const dr = r - bgR;
+  const dg = g - bgG;
+  const db = b - bgB;
+  const avgDiff = (dr + dg + db) / 3;
+  // Pure luminance/shadow shift has (dr - avgDiff) ≈ 0 while hue/chroma shift has high residual
+  const cr = dr - avgDiff;
+  const cg = dg - avgDiff;
+  const cb = db - avgDiff;
+  const chromaDist = Math.hypot(cr, cg, cb);
+  const lumaDist = Math.abs(avgDiff);
+  // Tolerate moderate shadows (~0.52 luma weight) while strictly guarding colored sticker edges (1.35 chroma weight)
+  return Math.hypot(chromaDist * 1.35, lumaDist * 0.62);
+}
+
+/**
+ * Fast border-connected solid & softly-lit gradient background remover (< 60ms) for drawings, logos,
+ * phone photos on paper/white, and studio shots with corner shadows or lighting falloff.
+ * When `requireCleanBorder` is true, returns null if the image border has busy textured scenery.
  */
 export function removeUniformBackgroundFast(
   rgba: Uint8ClampedArray,
@@ -372,50 +438,72 @@ export function removeUniformBackgroundFast(
   const total = width * height;
   if (total <= 4 || rgba.length < total * 4) return null;
 
-  const borderR: number[] = [];
-  const borderG: number[] = [];
-  const borderB: number[] = [];
-  const stepX = Math.max(1, Math.floor(width / 64));
-  const stepY = Math.max(1, Math.floor(height / 64));
+  const cw = Math.max(2, Math.floor(width * 0.14));
+  const ch = Math.max(2, Math.floor(height * 0.14));
+  const tl = sampleRegionMedianRgb(rgba, width, height, 0, 0, cw - 1, ch - 1);
+  const tr = sampleRegionMedianRgb(rgba, width, height, width - cw, 0, width - 1, ch - 1);
+  const bl = sampleRegionMedianRgb(rgba, width, height, 0, height - ch, cw - 1, height - 1);
+  const br = sampleRegionMedianRgb(rgba, width, height, width - cw, height - ch, width - 1, height - 1);
 
-  const pushSample = (x: number, y: number) => {
+  const globalMedian = sampleRegionMedianRgb(rgba, width, height, 0, 0, width - 1, height - 1);
+  const cornerValid = [tl, tr, bl, br].filter(Boolean) as Array<readonly [number, number, number]>;
+  if (cornerValid.length < 2 && !globalMedian) return null;
+
+  const fallbackColor: readonly [number, number, number] =
+    cornerValid[0] ?? globalMedian ?? [255, 255, 255];
+  const cTL = tl ?? fallbackColor;
+  const cTR = tr ?? fallbackColor;
+  const cBL = bl ?? fallbackColor;
+  const cBR = br ?? fallbackColor;
+
+  // Compute expected gradient background RGB at normalized coordinates (x, y) via corner bilinear field
+  const denomX = Math.max(1, width - 1);
+  const denomY = Math.max(1, height - 1);
+  const expectedBgAt = (x: number, y: number): readonly [number, number, number] => {
+    const u = x / denomX;
+    const v = y / denomY;
+    const topR = cTL[0] + (cTR[0] - cTL[0]) * u;
+    const topG = cTL[1] + (cTR[1] - cTL[1]) * u;
+    const topB = cTL[2] + (cTR[2] - cTL[2]) * u;
+    const botR = cBL[0] + (cBR[0] - cBL[0]) * u;
+    const botG = cBL[1] + (cBR[1] - cBL[1]) * u;
+    const botB = cBL[2] + (cBR[2] - cBL[2]) * u;
+    return [
+      topR + (botR - topR) * v,
+      topG + (botG - topG) * v,
+      topB + (botB - topB) * v,
+    ];
+  };
+
+  // Validate perimeter uniformity against the smooth gradient background field
+  let borderSamples = 0;
+  let matchBorder = 0;
+  const stepX = Math.max(1, Math.floor(width / 48));
+  const stepY = Math.max(1, Math.floor(height / 48));
+  const checkBorderPx = (x: number, y: number) => {
     const p4 = (y * width + x) * 4;
     if (rgba[p4 + 3] < 200) return;
-    borderR.push(rgba[p4]);
-    borderG.push(rgba[p4 + 1]);
-    borderB.push(rgba[p4 + 2]);
+    borderSamples += 1;
+    const [er, eg, eb] = expectedBgAt(x, y);
+    const d = shadowTolerantColorDist(rgba[p4], rgba[p4 + 1], rgba[p4 + 2], er, eg, eb);
+    if (d <= 34) matchBorder += 1;
   };
-
   for (let x = 0; x < width; x += stepX) {
-    pushSample(x, 0);
-    pushSample(x, height - 1);
+    checkBorderPx(x, 0);
+    checkBorderPx(x, height - 1);
   }
   for (let y = 0; y < height; y += stepY) {
-    pushSample(0, y);
-    pushSample(width - 1, y);
+    checkBorderPx(0, y);
+    checkBorderPx(width - 1, y);
   }
 
-  if (borderR.length < 16) return null;
-
-  const medianOf = (arr: number[]) => {
-    const sorted = [...arr].sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)];
-  };
-  const bgR = medianOf(borderR);
-  const bgG = medianOf(borderG);
-  const bgB = medianOf(borderB);
-
-  let matchBorder = 0;
-  for (let i = 0; i < borderR.length; i += 1) {
-    const d = Math.hypot(borderR[i] - bgR, borderG[i] - bgG, borderB[i] - bgB);
-    if (d <= 26) matchBorder += 1;
-  }
-  const borderUniformity = matchBorder / borderR.length;
-  if (options?.requireCleanBorder && borderUniformity < 0.92) {
+  if (borderSamples < 12) return null;
+  const borderUniformity = matchBorder / borderSamples;
+  if (options?.requireCleanBorder && borderUniformity < 0.86) {
     return null;
   }
 
-  const hardTol = options?.tolerance ?? (options?.requireCleanBorder ? 32 : 44);
+  const hardTol = options?.tolerance ?? (options?.requireCleanBorder ? 34 : 48);
   const softTol = hardTol + 24;
 
   const alpha = new Uint8Array(total).fill(255);
@@ -424,7 +512,7 @@ export function removeUniformBackgroundFast(
   let head = 0;
   let tail = 0;
 
-  const trySeed = (idx: number) => {
+  const trySeed = (idx: number, x: number, y: number) => {
     if (visited[idx]) return;
     visited[idx] = 1;
     const p4 = idx * 4;
@@ -433,7 +521,8 @@ export function removeUniformBackgroundFast(
       queue[tail++] = idx;
       return;
     }
-    const d = Math.hypot(rgba[p4] - bgR, rgba[p4 + 1] - bgG, rgba[p4 + 2] - bgB);
+    const [er, eg, eb] = expectedBgAt(x, y);
+    const d = shadowTolerantColorDist(rgba[p4], rgba[p4 + 1], rgba[p4 + 2], er, eg, eb);
     if (d <= hardTol) {
       alpha[idx] = 0;
       queue[tail++] = idx;
@@ -441,12 +530,12 @@ export function removeUniformBackgroundFast(
   };
 
   for (let x = 0; x < width; x += 1) {
-    trySeed(x);
-    trySeed((height - 1) * width + x);
+    trySeed(x, x, 0);
+    trySeed((height - 1) * width + x, x, height - 1);
   }
   for (let y = 1; y < height - 1; y += 1) {
-    trySeed(y * width);
-    trySeed(y * width + (width - 1));
+    trySeed(y * width, 0, y);
+    trySeed(y * width + (width - 1), width - 1, y);
   }
 
   while (head < tail) {
@@ -470,7 +559,10 @@ export function removeUniformBackgroundFast(
         queue[tail++] = n;
         continue;
       }
-      const d = Math.hypot(rgba[p4] - bgR, rgba[p4 + 1] - bgG, rgba[p4 + 2] - bgB);
+      const nx = n % width;
+      const ny = (n - nx) / width;
+      const [er, eg, eb] = expectedBgAt(nx, ny);
+      const d = shadowTolerantColorDist(rgba[p4], rgba[p4 + 1], rgba[p4 + 2], er, eg, eb);
       if (d <= hardTol) {
         alpha[n] = 0;
         queue[tail++] = n;
@@ -481,7 +573,7 @@ export function removeUniformBackgroundFast(
     }
   }
 
-  // Require meaningful foreground remaining (>= 4% and <= 96% opaque)
+  // Require meaningful foreground remaining (>= 3% and <= 97% opaque)
   let fgCount = 0;
   for (let i = 0; i < total; i += 1) {
     if (alpha[i] >= 128) fgCount += 1;
@@ -491,8 +583,126 @@ export function removeUniformBackgroundFast(
     return null;
   }
 
-  const polished = polishStickerAlphaMask(alpha, rgba, width, height);
-  return polished;
+  return polishStickerAlphaMask(alpha, rgba, width, height);
+}
+
+/**
+ * Local salient foreground extractor fallback when remote AI CDN weights cannot be fetched
+ * (offline or blocked mobile networks). Uses outer-frame color clustering + center-weighted
+ * foreground retention so the user still receives a clean usable cutout instead of a failure.
+ */
+export function extractForegroundSalientFast(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): { readonly alpha: Uint8Array; readonly rgba: Uint8ClampedArray } | null {
+  const total = width * height;
+  if (total <= 16 || rgba.length < total * 4) return null;
+
+  // First try relaxed gradient/solid flood
+  const relaxed = removeUniformBackgroundFast(rgba, width, height, {
+    requireCleanBorder: false,
+    tolerance: 52,
+  });
+  if (relaxed) return relaxed;
+
+  // Sample border ring swatches (8 perimeter sectors)
+  const palette: Array<readonly [number, number, number]> = [];
+  const rings: Array<[number, number, number, number]> = [
+    [0, 0, width * 0.33, height * 0.1],
+    [width * 0.33, 0, width * 0.66, height * 0.1],
+    [width * 0.66, 0, width - 1, height * 0.1],
+    [0, height * 0.9, width * 0.33, height - 1],
+    [width * 0.33, height * 0.9, width * 0.66, height - 1],
+    [width * 0.66, height * 0.9, width - 1, height - 1],
+    [0, height * 0.25, width * 0.1, height * 0.75],
+    [width * 0.9, height * 0.25, width - 1, height * 0.75],
+  ];
+  for (const [x0, y0, x1, y1] of rings) {
+    const c = sampleRegionMedianRgb(rgba, width, height, x0, y0, x1, y1);
+    if (c) palette.push(c);
+  }
+  if (palette.length === 0) return null;
+
+  const alpha = new Uint8Array(total).fill(255);
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  const minPaletteDist = (r: number, g: number, b: number) => {
+    let best = Infinity;
+    for (let i = 0; i < palette.length; i += 1) {
+      const [pr, pg, pb] = palette[i];
+      const d = shadowTolerantColorDist(r, g, b, pr, pg, pb);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  for (let x = 0; x < width; x += 1) {
+    const topIdx = x;
+    const botIdx = (height - 1) * width + x;
+    for (const idx of [topIdx, botIdx]) {
+      if (visited[idx]) continue;
+      visited[idx] = 1;
+      const p4 = idx * 4;
+      if (minPaletteDist(rgba[p4], rgba[p4 + 1], rgba[p4 + 2]) <= 46) {
+        alpha[idx] = 0;
+        queue[tail++] = idx;
+      }
+    }
+  }
+  for (let y = 1; y < height - 1; y += 1) {
+    for (const idx of [y * width, y * width + width - 1]) {
+      if (visited[idx]) continue;
+      visited[idx] = 1;
+      const p4 = idx * 4;
+      if (minPaletteDist(rgba[p4], rgba[p4 + 1], rgba[p4 + 2]) <= 46) {
+        alpha[idx] = 0;
+        queue[tail++] = idx;
+      }
+    }
+  }
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % width;
+    const y = (idx - x) / width;
+    // Slight protection near very center (cx, cy) unless closely matching background
+    const cxNorm = (x - width / 2) / Math.max(1, width * 0.5);
+    const cyNorm = (y - height / 2) / Math.max(1, height * 0.5);
+    const centerPenalty = Math.max(0, 1 - Math.hypot(cxNorm, cyNorm)) * 12;
+    const limit = 44 - centerPenalty;
+
+    const neighbors = [
+      x > 0 ? idx - 1 : -1,
+      x + 1 < width ? idx + 1 : -1,
+      y > 0 ? idx - width : -1,
+      y + 1 < height ? idx + width : -1,
+    ];
+    for (const n of neighbors) {
+      if (n < 0 || visited[n]) continue;
+      visited[n] = 1;
+      const p4 = n * 4;
+      const d = minPaletteDist(rgba[p4], rgba[p4 + 1], rgba[p4 + 2]);
+      if (d <= limit) {
+        alpha[n] = 0;
+        queue[tail++] = n;
+      }
+    }
+  }
+
+  let fgCount = 0;
+  for (let i = 0; i < total; i += 1) {
+    if (alpha[i] >= 128) fgCount += 1;
+  }
+  const fgRatio = fgCount / total;
+  if (fgRatio < 0.04 || fgRatio > 0.96) {
+    return null;
+  }
+
+  return polishStickerAlphaMask(alpha, rgba, width, height);
 }
 
 export interface FileProgressEntry {

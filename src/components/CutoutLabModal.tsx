@@ -42,6 +42,7 @@ import {
   applyEdgeRefinementToRgba,
   applyLassoToTiledMask,
   applyMagicWandToTiledMask,
+  applySmartBrushSegmentToTiledMask,
   captureTileDiffs,
   createEmptyLabHistory,
   createTiledMaskFromAlpha,
@@ -96,16 +97,24 @@ export function CutoutLabModal({
   const { resolvedTheme } = useTheme();
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const [tool, setTool] = useState<LabToolId>('erase');
+  const [tool, setTool] = useState<LabToolId>('smart-erase');
   const [subMode, setSubMode] = useState<'erase' | 'restore'>('erase');
-  const [brushSize, setBrushSize] = useState<number>(28);
+  const [brushSize, setBrushSize] = useState<number>(32);
   const [hardness, setHardness] = useState<number>(85);
-  const [tolerance, setTolerance] = useState<number>(26);
+  const [tolerance, setTolerance] = useState<number>(24);
   const [refinement, setRefinement] = useState<EdgeRefinementParams>(DEFAULT_EDGE_REFINEMENT);
   const [showRefinePanel, setShowRefinePanel] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
   );
+  const [mobileEdgesOpen, setMobileEdgesOpen] = useState<boolean>(false);
+  const [loupeInfo, setLoupeInfo] = useState<{
+    readonly visible: boolean;
+    readonly placeEnd: boolean;
+    readonly imgX: number;
+    readonly imgY: number;
+  }>({ visible: false, placeEnd: true, imgX: 0, imgY: 0 });
   const [isPanDragging, setIsPanDragging] = useState<boolean>(false);
 
   const [zoom, setZoom] = useState<number>(1);
@@ -140,6 +149,7 @@ export function CutoutLabModal({
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const brushSnapshotRef = useRef<Map<number, Uint8Array> | null>(null);
   const lastBrushPtRef = useRef<{ x: number; y: number } | null>(null);
+  const smartSeedRgbRef = useRef<readonly [number, number, number] | null>(null);
   const lassoPtsRef = useRef<Array<{ x: number; y: number }>>([]);
   const panDragRef = useRef<{
     kind: 'pan' | 'curtain';
@@ -580,15 +590,23 @@ export function CutoutLabModal({
 
     // Precision Reticle (1:1 exact touch point — never offset or shifted)
     const cursor = touchCursorRef.current;
-    if (cursor && (tool === 'erase' || tool === 'restore' || tool === 'wand' || tool === 'color-range')) {
+    if (
+      cursor &&
+      (tool === 'smart-erase' ||
+        tool === 'erase' ||
+        tool === 'restore' ||
+        tool === 'wand' ||
+        tool === 'color-range')
+    ) {
       const sx = pan.x + cursor.imgX * zoom;
       const sy = pan.y + cursor.imgY * zoom;
 
       ctx.save();
-      if (tool === 'erase' || tool === 'restore') {
+      if (tool === 'smart-erase' || tool === 'erase' || tool === 'restore') {
         const radiusScreen = Math.max(4, (brushSize * 0.5) * zoom);
-        ctx.strokeStyle = tool === 'erase' ? dangerColor : primaryColor;
-        ctx.lineWidth = 1.75;
+        ctx.strokeStyle =
+          tool === 'smart-erase' ? primaryColor : tool === 'erase' ? dangerColor : primaryColor;
+        ctx.lineWidth = 1.85;
         ctx.beginPath();
         ctx.arc(sx, sy, radiusScreen, 0, Math.PI * 2);
         ctx.stroke();
@@ -618,6 +636,79 @@ export function CutoutLabModal({
     ctx.restore();
   }, [open, viewport, zoom, pan, compareOpen, curtainRatio, tool, brushSize, renderTick, resolvedTheme]);
 
+  // Live 2.8x Magnifier Loupe rendering whenever touching / actively drawing
+  useEffect(() => {
+    if (!open || !loupeInfo.visible) return;
+    const lCanvas = loupeCanvasRef.current;
+    const src = sourceDataRef.current;
+    if (!lCanvas || !src) return;
+
+    const sizeCss = 112;
+    const dpr = window.devicePixelRatio || 1;
+    const pxW = Math.round(sizeCss * dpr);
+    if (lCanvas.width !== pxW || lCanvas.height !== pxW) {
+      lCanvas.width = pxW;
+      lCanvas.height = pxW;
+    }
+    const ctx = lCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const styles = getComputedStyle(document.documentElement);
+    const checkerA = styles.getPropertyValue('--color-checker-a').trim();
+    const checkerB = styles.getPropertyValue('--color-checker-b').trim();
+    const primaryColor = styles.getPropertyValue('--color-primary').trim();
+    const dangerColor = styles.getPropertyValue('--color-danger').trim();
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, sizeCss, sizeCss);
+
+    // Checkerboard inside loupe
+    const chk = 10;
+    ctx.fillStyle = checkerA;
+    ctx.fillRect(0, 0, sizeCss, sizeCss);
+    ctx.fillStyle = checkerB;
+    for (let y = 0; y < sizeCss; y += chk) {
+      for (let x = 0; x < sizeCss; x += chk) {
+        if ((Math.round(y / chk) + Math.round(x / chk)) % 2 === 1) {
+          ctx.fillRect(x, y, chk, chk);
+        }
+      }
+    }
+
+    // Draw zoomed slice centered precisely on (imgX, imgY)
+    const loupeZoom = Math.max(zoom * 2.4, 2.8);
+    const half = sizeCss / 2;
+    ctx.imageSmoothingEnabled = loupeZoom < 4;
+    ctx.drawImage(
+      src.compositeCanvas,
+      half - loupeInfo.imgX * loupeZoom,
+      half - loupeInfo.imgY * loupeZoom,
+      src.width * loupeZoom,
+      src.height * loupeZoom,
+    );
+
+    // Brush ring & crosshair centered at loupe center
+    const ringColor = tool === 'erase' ? dangerColor : primaryColor;
+    if (tool === 'smart-erase' || tool === 'erase' || tool === 'restore') {
+      const rLoupe = Math.max(4, (brushSize * 0.5) * loupeZoom);
+      ctx.strokeStyle = ringColor;
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      ctx.arc(half, half, rLoupe, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = primaryColor;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(half - 8, half);
+    ctx.lineTo(half + 8, half);
+    ctx.moveTo(half, half - 8);
+    ctx.lineTo(half, half + 8);
+    ctx.stroke();
+    ctx.restore();
+  }, [open, loupeInfo, zoom, tool, brushSize, renderTick, resolvedTheme]);
+
   const stageToImageCoords = useCallback(
     (clientX: number, clientY: number): { imgX: number; imgY: number; fingerX: number; fingerY: number } => {
       const canvas = canvasRef.current;
@@ -636,7 +727,7 @@ export function CutoutLabModal({
   );
 
   const effectiveMode = useMemo<'erase' | 'restore'>(() => {
-    if (tool === 'erase') return 'erase';
+    if (tool === 'erase' || tool === 'smart-erase') return 'erase';
     if (tool === 'restore') return 'restore';
     return subMode;
   }, [tool, subMode]);
@@ -646,7 +737,11 @@ export function CutoutLabModal({
     const layer = maskLayerRef.current;
     if (!src || !layer) return;
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic or already-cancelled pointer capture errors
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const localX = e.clientX - rect.left;
     const localY = e.clientY - rect.top;
@@ -709,6 +804,50 @@ export function CutoutLabModal({
     const isTouch = e.pointerType === 'touch';
     const pt = stageToImageCoords(e.clientX, e.clientY);
     touchCursorRef.current = { ...pt, isTouch };
+    setMobileEdgesOpen(false);
+
+    if (
+      (isTouch || viewport.width < 1024) &&
+      (tool === 'smart-erase' || tool === 'erase' || tool === 'restore' || tool === 'lasso')
+    ) {
+      setLoupeInfo({
+        visible: true,
+        placeEnd: pt.fingerX < viewport.width * 0.52,
+        imgX: pt.imgX,
+        imgY: pt.imgY,
+      });
+    }
+
+    if (tool === 'smart-erase') {
+      const ix = Math.max(0, Math.min(src.width - 1, Math.floor(pt.imgX)));
+      const iy = Math.max(0, Math.min(src.height - 1, Math.floor(pt.imgY)));
+      const idx4 = (iy * src.width + ix) * 4;
+      const seedRgb: readonly [number, number, number] = [
+        src.rgba[idx4],
+        src.rgba[idx4 + 1],
+        src.rgba[idx4 + 2],
+      ];
+      smartSeedRgbRef.current = seedRgb;
+      const snapshots = new Map<number, Uint8Array>();
+      brushSnapshotRef.current = snapshots;
+      lastBrushPtRef.current = { x: pt.imgX, y: pt.imgY };
+      applySmartBrushSegmentToTiledMask({
+        layer,
+        sourceRgba: src.rgba,
+        x0: pt.imgX,
+        y0: pt.imgY,
+        x1: pt.imgX,
+        y1: pt.imgY,
+        radiusPx: brushSize / 2,
+        hardness: hardness / 100,
+        targetRgb: seedRgb,
+        tolerance,
+        mode: 'erase',
+        prevSnapshots: snapshots,
+      });
+      blitBrushDirtyRect(pt.imgX, pt.imgY, pt.imgX, pt.imgY, brushSize / 2);
+      return;
+    }
 
     if (tool === 'erase' || tool === 'restore') {
       const snapshots = new Map<number, Uint8Array>();
@@ -799,6 +938,7 @@ export function CutoutLabModal({
 
     // Active 2-finger pinch zoom & pan
     if (pinchRef.current && activePointersRef.current.size === 2) {
+      setLoupeInfo((prev) => (prev.visible ? { ...prev, visible: false } : prev));
       const pts = Array.from(activePointersRef.current.values());
       const dist = Math.max(10, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y));
       const midX = (pts[0].x + pts[1].x) / 2;
@@ -837,9 +977,47 @@ export function CutoutLabModal({
       return;
     }
 
+    if (tool === 'smart-erase' && brushSnapshotRef.current && lastBrushPtRef.current && smartSeedRgbRef.current) {
+      const x0 = lastBrushPtRef.current.x;
+      const y0 = lastBrushPtRef.current.y;
+      if (isTouch || viewport.width < 1024) {
+        setLoupeInfo({
+          visible: true,
+          placeEnd: pt.fingerX < viewport.width * 0.52,
+          imgX: pt.imgX,
+          imgY: pt.imgY,
+        });
+      }
+      applySmartBrushSegmentToTiledMask({
+        layer,
+        sourceRgba: src.rgba,
+        x0,
+        y0,
+        x1: pt.imgX,
+        y1: pt.imgY,
+        radiusPx: brushSize / 2,
+        hardness: hardness / 100,
+        targetRgb: smartSeedRgbRef.current,
+        tolerance,
+        mode: 'erase',
+        prevSnapshots: brushSnapshotRef.current,
+      });
+      lastBrushPtRef.current = { x: pt.imgX, y: pt.imgY };
+      blitBrushDirtyRect(x0, y0, pt.imgX, pt.imgY, brushSize / 2);
+      return;
+    }
+
     if ((tool === 'erase' || tool === 'restore') && brushSnapshotRef.current && lastBrushPtRef.current) {
       const x0 = lastBrushPtRef.current.x;
       const y0 = lastBrushPtRef.current.y;
+      if (isTouch || viewport.width < 1024) {
+        setLoupeInfo({
+          visible: true,
+          placeEnd: pt.fingerX < viewport.width * 0.52,
+          imgX: pt.imgX,
+          imgY: pt.imgY,
+        });
+      }
       applyBrushSegmentToTiledMask({
         layer,
         x0,
@@ -861,6 +1039,14 @@ export function CutoutLabModal({
       if (Math.hypot(pt.imgX - last.x, pt.imgY - last.y) >= 1.5 / Math.max(0.25, zoom)) {
         lassoPtsRef.current.push({ x: pt.imgX, y: pt.imgY });
       }
+      if (isTouch || viewport.width < 1024) {
+        setLoupeInfo({
+          visible: true,
+          placeEnd: pt.fingerX < viewport.width * 0.52,
+          imgX: pt.imgX,
+          imgY: pt.imgY,
+        });
+      }
       setRenderTick((n) => n + 1);
       return;
     }
@@ -870,8 +1056,12 @@ export function CutoutLabModal({
 
   const handlePointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     activePointersRef.current.delete(e.pointerId);
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture errors
     }
     if (activePointersRef.current.size < 2) {
       pinchRef.current = null;
@@ -879,6 +1069,8 @@ export function CutoutLabModal({
 
     panDragRef.current = null;
     setIsPanDragging(false);
+    smartSeedRgbRef.current = null;
+    setLoupeInfo((prev) => (prev.visible ? { ...prev, visible: false } : prev));
 
     const layer = maskLayerRef.current;
     if (layer && brushSnapshotRef.current) {
@@ -887,7 +1079,7 @@ export function CutoutLabModal({
         setHistory((prev) =>
           pushLabHistoryEntry(prev, {
             kind: 'mask',
-            label: effectiveMode,
+            label: tool === 'smart-erase' ? 'smart-erase' : effectiveMode,
             tileDiffs: diffs,
           }),
         );
@@ -1194,6 +1386,18 @@ export function CutoutLabModal({
             </div>
           )}
 
+          {/* Live Floating Touch Magnifier Loupe (positions opposite the finger so it is never hidden) */}
+          {loupeInfo.visible && (
+            <div
+              data-testid="lab-magnifier-loupe"
+              className={`pointer-events-none absolute top-3 z-30 w-[112px] h-[112px] rounded-full border-2 border-[var(--color-primary)] shadow-[var(--shadow-elevated)] overflow-hidden bg-[var(--color-surface)] ${
+                loupeInfo.placeEnd ? 'end-3' : 'start-3'
+              }`}
+            >
+              <canvas ref={loupeCanvasRef} className="w-full h-full block" />
+            </div>
+          )}
+
           {/* Pixel grid badge */}
           {zoom >= 8 && (
             <span
@@ -1204,14 +1408,14 @@ export function CutoutLabModal({
             </span>
           )}
 
-          {/* Zoom Bar up to 3200% with effortless step +/- */}
-          <div className="absolute bottom-2.5 start-2.5 z-10 inline-flex items-center gap-1 p-1 rounded-[14px] frosted-panel border border-[var(--color-border)] shadow-[var(--shadow-subtle)] max-w-[calc(100%-1.25rem)] overflow-x-auto">
+          {/* Compact Zoom Pill */}
+          <div className="absolute bottom-2.5 start-2.5 z-10 inline-flex items-center gap-0.5 sm:gap-1 p-1 rounded-[14px] frosted-panel border border-[var(--color-border)] shadow-[var(--shadow-subtle)] max-w-[calc(100%-1.25rem)] overflow-x-auto">
             <button
               type="button"
               onClick={() => stepZoom(0.75)}
               aria-label={t.studio.zoomOut}
               data-testid="lab-zoom-out"
-              className="min-h-[40px] min-w-[38px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-text)] hover:bg-[var(--color-hover-bg)] active:scale-95 cursor-pointer"
+              className="min-h-[38px] min-w-[36px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-text)] hover:bg-[var(--color-hover-bg)] active:scale-95 cursor-pointer"
             >
               <ZoomOut className="w-4 h-4" />
             </button>
@@ -1220,7 +1424,7 @@ export function CutoutLabModal({
               onClick={() => stepZoom(1.35)}
               aria-label={t.studio.zoomIn}
               data-testid="lab-zoom-in"
-              className="min-h-[40px] min-w-[38px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-text)] hover:bg-[var(--color-hover-bg)] active:scale-95 cursor-pointer"
+              className="min-h-[38px] min-w-[36px] inline-flex items-center justify-center rounded-[10px] text-[var(--color-text)] hover:bg-[var(--color-hover-bg)] active:scale-95 cursor-pointer"
             >
               <ZoomIn className="w-4 h-4" />
             </button>
@@ -1232,7 +1436,7 @@ export function CutoutLabModal({
                   type="button"
                   onClick={() => applyZoomPreset(p.value)}
                   data-testid={`lab-zoom-${p.value < 0 ? 'fit' : `${p.value * 100}`}`}
-                  className={`min-h-[40px] px-2.5 rounded-[10px] text-xs font-semibold tabular-nums cursor-pointer whitespace-nowrap active:scale-95 transition-[color,background-color,transform] duration-200 ${
+                  className={`min-h-[38px] px-2 rounded-[10px] text-xs font-semibold tabular-nums cursor-pointer whitespace-nowrap active:scale-95 transition-[color,background-color,transform] duration-200 ${
                     active
                       ? 'bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
                       : 'text-[var(--color-text)] hover:bg-[var(--color-hover-bg)]'
@@ -1242,18 +1446,235 @@ export function CutoutLabModal({
                 </button>
               );
             })}
-            <span className="px-2 text-xs font-bold tabular-nums text-[var(--color-text-muted)]">
+            <span className="px-1.5 text-xs font-bold tabular-nums text-[var(--color-text-muted)]">
               {zoomPct}%
             </span>
           </div>
+
+          {/* Mobile Expandable Edge & Border Popover */}
+          {mobileEdgesOpen && (
+            <div
+              data-testid="lab-mobile-edges-drawer"
+              className="lg:hidden absolute inset-x-3 bottom-3 z-20 rounded-[20px] border border-[var(--color-border)] bg-[var(--color-surface)] p-3.5 shadow-[var(--shadow-elevated)] flex flex-col gap-2.5 max-h-[62vh] overflow-y-auto"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-[var(--color-text)]">
+                  {ui.labMoreOptionsAction}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setMobileEdgesOpen(false)}
+                  aria-label={t.studio.closeDialog}
+                  className="min-h-[34px] min-w-[34px] rounded-[10px] inline-flex items-center justify-center text-[var(--color-text-muted)] hover:bg-[var(--color-hover-bg)] cursor-pointer"
+                >
+                  <IconClose size={15} />
+                </button>
+              </div>
+
+              {tool === 'smart-erase' && (
+                <Slider
+                  label={t.studio.labToleranceLabel}
+                  value={tolerance}
+                  min={6}
+                  max={70}
+                  onChangeValue={(v) => setTolerance(Math.round(v))}
+                />
+              )}
+
+              {(tool === 'smart-erase' || tool === 'erase' || tool === 'restore') && (
+                <Slider
+                  label={t.studio.labHardnessLabel}
+                  value={hardness}
+                  min={10}
+                  max={100}
+                  valueSuffix="%"
+                  onChangeValue={(v) => setHardness(Math.round(v))}
+                />
+              )}
+
+              {onChangeWhiteBorder && typeof whiteBorderMm === 'number' && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-[var(--color-text)]">
+                      {ui.stickerBorderTitle}
+                    </span>
+                    <span className="text-xs font-bold tabular-nums text-[var(--color-primary)]">
+                      {whiteBorderMm} {t.studio.mmUnit}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {LAB_BORDER_PRESETS_MM.map((preset) => {
+                      const active = Math.abs(whiteBorderMm - preset) < 0.05;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => onChangeWhiteBorder(preset)}
+                          aria-pressed={active}
+                          data-testid={`lab-mobile-border-preset-${preset}`}
+                          className={`min-h-[38px] rounded-[10px] border text-xs font-semibold tabular-nums cursor-pointer ${
+                            active
+                              ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                              : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]'
+                          }`}
+                        >
+                          {preset === 0 ? ui.borderNone : `${preset} ${t.studio.mmUnit}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <Slider
+                label={t.studio.labFeatherLabel}
+                value={refinement.featherPx}
+                min={0}
+                max={8}
+                step={1}
+                valueSuffix="px"
+                onChangeValue={(v) => updateRefinement({ featherPx: Math.round(v) })}
+              />
+              <Slider
+                label={t.studio.labShiftLabel}
+                value={refinement.shiftPx}
+                min={-5}
+                max={5}
+                step={1}
+                valueSuffix="px"
+                onChangeValue={(v) => updateRefinement({ shiftPx: Math.round(v) })}
+              />
+              <Slider
+                label={t.studio.labDefringeLabel}
+                value={refinement.defringePct}
+                min={0}
+                max={100}
+                step={5}
+                valueSuffix="%"
+                onChangeValue={(v) => updateRefinement({ defringePct: Math.round(v) })}
+              />
+
+              <Button
+                variant="secondary"
+                size="sm"
+                fullWidth
+                onClick={handleResetMask}
+                data-testid="lab-mobile-reset-mask-button"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                {t.studio.labResetMaskAction}
+              </Button>
+            </div>
+          )}
         </div>
 
-        {/* Tool & Edge Refinement Sidebar / Bottom Dock */}
-        <aside className="theme-surface shrink-0 w-full lg:w-[380px] max-h-[40vh] lg:max-h-none overflow-y-auto border-t lg:border-t-0 lg:border-s border-[var(--color-border)] bg-[var(--color-surface)] p-3 sm:p-4 pb-safe flex flex-col gap-2.5">
-          {/* 6 Precision Tools including single-finger Pan */}
-          <div className="grid grid-cols-6 gap-1.5">
+        {/* MOBILE (< lg): Compact Single-Slider + Horizontally Scrollable Smart Tool Capsule (~130px total so Stage keeps ~78% viewport height!) */}
+        <div
+          data-testid="lab-mobile-dock"
+          className="lg:hidden theme-surface shrink-0 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-3 pt-2 pb-safe flex flex-col gap-2"
+        >
+          {/* Contextual Row: single slider + Edges popover toggle */}
+          <div className="flex items-center gap-2">
+            <div className="flex-1 min-w-0">
+              {(tool === 'smart-erase' || tool === 'erase' || tool === 'restore') && (
+                <Slider
+                  label={t.studio.labBrushSizeLabel}
+                  value={brushSize}
+                  min={4}
+                  max={140}
+                  valueSuffix="px"
+                  onChangeValue={(v) => setBrushSize(Math.round(v))}
+                  testId="lab-mobile-brush-size-slider"
+                />
+              )}
+              {(tool === 'wand' || tool === 'color-range') && (
+                <Slider
+                  label={t.studio.labToleranceLabel}
+                  value={tolerance}
+                  min={4}
+                  max={90}
+                  onChangeValue={(v) => setTolerance(Math.round(v))}
+                  testId="lab-mobile-tolerance-slider"
+                />
+              )}
+              {tool === 'lasso' && (
+                <SegmentedControl<'erase' | 'restore'>
+                  fullWidth
+                  size="sm"
+                  ariaLabel={t.studio.cutoutLabTitle}
+                  value={subMode}
+                  onChange={setSubMode}
+                  options={[
+                    { id: 'erase', label: t.studio.labToolErase },
+                    { id: 'restore', label: t.studio.labToolRestore },
+                  ]}
+                />
+              )}
+              {tool === 'pan' && (
+                <p className="text-xs font-medium text-[var(--color-text-muted)] px-1 truncate">
+                  {t.studio.cutoutLabSubtitle}
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setMobileEdgesOpen((v) => !v)}
+              aria-pressed={mobileEdgesOpen}
+              data-testid="lab-mobile-edges-toggle"
+              className={`min-h-[44px] px-3 rounded-[12px] border text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer active:scale-95 ${
+                mobileEdgesOpen
+                  ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                  : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--color-primary)]" />
+              <span>{ui.labMoreOptionsAction}</span>
+            </button>
+          </div>
+
+          {/* Tool Carousel Row */}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-2">
             {(
               [
+                { id: 'smart-erase', label: ui.smartEraseToolLabel, renderIcon: () => <Sparkles className="w-4 h-4 shrink-0" /> },
+                { id: 'erase', label: t.studio.labToolErase, renderIcon: () => <Eraser className="w-4 h-4 shrink-0" /> },
+                { id: 'restore', label: t.studio.labToolRestore, renderIcon: () => <Brush className="w-4 h-4 shrink-0" /> },
+                { id: 'wand', label: t.studio.labToolWand, renderIcon: () => <IconWand size={16} /> },
+                { id: 'color-range', label: t.studio.labToolColorRange, renderIcon: () => <Pipette className="w-4 h-4 shrink-0" /> },
+                { id: 'lasso', label: t.studio.labToolLasso, renderIcon: () => <Lasso className="w-4 h-4 shrink-0" /> },
+                { id: 'pan', label: ui.panToolLabel, renderIcon: () => <Hand className="w-4 h-4 shrink-0" /> },
+              ] as const
+            ).map((item) => {
+              const active = tool === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTool(item.id)}
+                  aria-pressed={active}
+                  data-testid={`lab-mobile-tool-${item.id}`}
+                  className={`min-h-[46px] min-w-[66px] px-2 py-1 rounded-[12px] border flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold shrink-0 active:scale-[0.97] transition-[color,background-color,border-color,transform] duration-200 cursor-pointer ${
+                    active
+                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]/80'
+                  }`}
+                >
+                  {item.renderIcon()}
+                  <span className="whitespace-nowrap">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* DESKTOP (>= lg) Full Side Inspector */}
+        <aside className="hidden lg:flex theme-surface shrink-0 w-[380px] overflow-y-auto border-s border-[var(--color-border)] bg-[var(--color-surface)] p-4 flex-col gap-2.5">
+          {/* 7 Precision Tools including Smart Erase & single-finger Pan */}
+          <div className="grid grid-cols-4 gap-1.5">
+            {(
+              [
+                { id: 'smart-erase', label: ui.smartEraseToolLabel, renderIcon: () => <Sparkles className="w-4 h-4 shrink-0" /> },
                 { id: 'erase', label: t.studio.labToolErase, renderIcon: () => <Eraser className="w-4 h-4 shrink-0" /> },
                 { id: 'restore', label: t.studio.labToolRestore, renderIcon: () => <Brush className="w-4 h-4 shrink-0" /> },
                 { id: 'wand', label: t.studio.labToolWand, renderIcon: () => <IconWand size={16} /> },
@@ -1299,7 +1720,7 @@ export function CutoutLabModal({
           )}
 
           {/* Brush Parameters */}
-          {(tool === 'erase' || tool === 'restore') && (
+          {(tool === 'smart-erase' || tool === 'erase' || tool === 'restore') && (
             <div className="rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface-2)] p-3 flex flex-col gap-2">
               <Slider
                 label={t.studio.labBrushSizeLabel}
@@ -1318,6 +1739,16 @@ export function CutoutLabModal({
                 valueSuffix="%"
                 onChangeValue={(v) => setHardness(Math.round(v))}
               />
+              {tool === 'smart-erase' && (
+                <Slider
+                  label={t.studio.labToleranceLabel}
+                  value={tolerance}
+                  min={6}
+                  max={70}
+                  onChangeValue={(v) => setTolerance(Math.round(v))}
+                  testId="lab-smart-tolerance-slider"
+                />
+              )}
             </div>
           )}
 

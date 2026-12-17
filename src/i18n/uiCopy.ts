@@ -36,6 +36,16 @@ export interface UiCopy {
   readonly stickerBorderTitle: string;
   readonly borderNone: string;
   readonly quickEditSticker: string;
+  readonly smartEraseToolLabel: string;
+  readonly labMoreOptionsAction: string;
+  readonly overflowAdvisorTitle: string;
+  readonly overflowRequestedLabel: string;
+  readonly overflowMaxFitLabel: string;
+  readonly overflowSinglePageMaxLabel: string;
+  readonly overflowApplyFitAction: string;
+  readonly overflowMoveSheetAction: string;
+  readonly overflowRemoveSmallestAction: string;
+  readonly enlargeSavedHint: string;
 }
 
 const UI_COPY: Record<SupportedLocale, UiCopy> = {
@@ -75,6 +85,16 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     stickerBorderTitle: 'حافة الستيكر البيضاء',
     borderNone: 'بدون',
     quickEditSticker: 'ضبط الحواف والمقاس',
+    smartEraseToolLabel: 'ممحاة ذكية',
+    labMoreOptionsAction: 'حواف',
+    overflowAdvisorTitle: 'المقاس المكبّر لا يتسع مع البقية في ورقة واحدة',
+    overflowRequestedLabel: 'المقاس الذي اخترته',
+    overflowMaxFitLabel: 'أقصى مقاس متاح مع كل الملصقات',
+    overflowSinglePageMaxLabel: 'أقصى مساحة للورقة الواحدة',
+    overflowApplyFitAction: 'تطبيق {w}×{h} مم',
+    overflowMoveSheetAction: 'نقل الزائد ({n}) لورقة 2',
+    overflowRemoveSmallestAction: 'حذف {n} ملصق صغير',
+    enlargeSavedHint: 'تم الحفاظ على مقاسك وترتيب البقية حوله',
   },
   en: {
     themeLabel: 'Appearance',
@@ -112,6 +132,16 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     stickerBorderTitle: 'Sticker White Border',
     borderNone: 'None',
     quickEditSticker: 'Border & Size',
+    smartEraseToolLabel: 'Smart Erase',
+    labMoreOptionsAction: 'Edges',
+    overflowAdvisorTitle: 'Enlarged sticker does not fit on 1 sheet with all others',
+    overflowRequestedLabel: 'Requested size',
+    overflowMaxFitLabel: 'Max fit with all stickers',
+    overflowSinglePageMaxLabel: 'Single page limit',
+    overflowApplyFitAction: 'Use {w}×{h} mm',
+    overflowMoveSheetAction: 'Move {n} extra to Sheet 2',
+    overflowRemoveSmallestAction: 'Remove {n} small item',
+    enlargeSavedHint: 'Kept your enlarged size and arranged others around it',
   },
   fr: {
     themeLabel: 'Apparence',
@@ -149,6 +179,16 @@ const UI_COPY: Record<SupportedLocale, UiCopy> = {
     stickerBorderTitle: 'Bordure blanche',
     borderNone: 'Sans',
     quickEditSticker: 'Bordure & Taille',
+    smartEraseToolLabel: 'Gomme smart',
+    labMoreOptionsAction: 'Bords',
+    overflowAdvisorTitle: 'Le sticker agrandi dépasse une seule page avec les autres',
+    overflowRequestedLabel: 'Taille demandée',
+    overflowMaxFitLabel: 'Taille max avec tous',
+    overflowSinglePageMaxLabel: 'Limite page unique',
+    overflowApplyFitAction: 'Appliquer {w}×{h} mm',
+    overflowMoveSheetAction: 'Mettre {n} sur page 2',
+    overflowRemoveSmallestAction: 'Retirer {n} petit sticker',
+    enlargeSavedHint: 'Taille agrandie conservée, autres réorganisés autour',
   },
 };
 

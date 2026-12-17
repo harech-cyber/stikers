@@ -9,6 +9,7 @@ import {
   applyAlphaMaskToRgba,
   detectHasTransparency,
   extractAlphaFromModelData,
+  extractForegroundSalientFast,
   polishStickerAlphaMask,
   removeUniformBackgroundFast,
   resolveCutoutWorkerConfig,
@@ -134,6 +135,55 @@ test('removeUniformBackgroundFast isolates central subject cleanly on white back
   assert.equal(res.rgba[3], 0);
   assert.equal(res.rgba[(7 * w + 7) * 4 + 3], 255);
   assert.equal(detectHasTransparency(res.rgba, w, h), true);
+});
+
+test('removeUniformBackgroundFast handles real-world gradient lighting and shadow backdrop', () => {
+  const w = 40;
+  const h = 40;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const p4 = (y * w + x) * 4;
+      const inSubject = x >= 12 && x <= 27 && y >= 12 && y <= 27;
+      if (inSubject) {
+        rgba[p4] = 35;
+        rgba[p4 + 1] = 110;
+        rgba[p4 + 2] = 225;
+      } else {
+        // Diagonal lighting falloff from warm cream (252,246,238) to shaded paper (210,204,196)
+        const t = (x + y) / (w + h - 2);
+        rgba[p4] = Math.round(252 - t * 42);
+        rgba[p4 + 1] = Math.round(246 - t * 42);
+        rgba[p4 + 2] = Math.round(238 - t * 42);
+      }
+      rgba[p4 + 3] = 255;
+    }
+  }
+  const res = removeUniformBackgroundFast(rgba, w, h, { requireCleanBorder: true });
+  assert.ok(res !== null);
+  assert.equal(res.rgba[3], 0);
+  assert.equal(res.rgba[((h - 1) * w + (w - 1)) * 4 + 3], 0);
+  assert.equal(res.rgba[(20 * w + 20) * 4 + 3], 255);
+});
+
+test('extractForegroundSalientFast isolates central colorful subject cleanly', () => {
+  const w = 32;
+  const h = 32;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const p4 = (y * w + x) * 4;
+      const inSubject = x >= 9 && x <= 22 && y >= 9 && y <= 22;
+      rgba[p4] = inSubject ? 235 : 222;
+      rgba[p4 + 1] = inSubject ? 55 : 224;
+      rgba[p4 + 2] = inSubject ? 70 : 220;
+      rgba[p4 + 3] = 255;
+    }
+  }
+  const res = extractForegroundSalientFast(rgba, w, h);
+  assert.ok(res !== null);
+  assert.equal(res.rgba[3], 0);
+  assert.equal(res.rgba[(15 * w + 15) * 4 + 3], 255);
 });
 
 test('polishStickerAlphaMask suppresses faint haze and removes isolated dust speckles', () => {

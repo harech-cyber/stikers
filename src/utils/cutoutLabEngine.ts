@@ -1,7 +1,7 @@
 export const LAB_TILE_SIZE = 256;
 export const MAX_LAB_HISTORY = 120;
 
-export type LabToolId = 'erase' | 'restore' | 'wand' | 'color-range' | 'lasso' | 'pan';
+export type LabToolId = 'smart-erase' | 'erase' | 'restore' | 'wand' | 'color-range' | 'lasso' | 'pan';
 
 export interface EdgeRefinementParams {
   readonly featherPx: number;
@@ -339,6 +339,142 @@ export function applyBrushSegmentToTiledMask(params: {
           const weight =
             dist <= innerR ? 1 : Math.max(0, Math.min(1, 1 - (dist - innerR) / featherSpan));
           if (weight <= 0) continue;
+
+          const rx = px - dims.x0;
+          const cur = tile[rowOff + rx];
+          const next =
+            mode === 'erase'
+              ? Math.min(cur, Math.round(255 * (1 - weight)))
+              : Math.max(cur, Math.round(255 * weight));
+
+          if (next !== cur) {
+            if (!tileModified) {
+              if (prevSnapshots && !prevSnapshots.has(tileIndex)) {
+                prevSnapshots.set(tileIndex, new Uint8Array(tile));
+              }
+              tileModified = true;
+            }
+            tile[rowOff + rx] = next;
+          }
+        }
+      }
+
+      if (tileModified) {
+        touchedTiles.add(tileIndex);
+      }
+    }
+  }
+
+  return touchedTiles;
+}
+
+/**
+ * Smart Edge-Aware Brush:
+ * Erases ONLY pixels whose RGB color is similar to `targetRgb` (the touched backdrop color),
+ * with soft anti-aliased falloff near the color tolerance boundary, protecting contrasting
+ * sticker foreground pixels even when a user's fingertip slightly overlaps the sticker edge.
+ */
+export function applySmartBrushSegmentToTiledMask(params: {
+  readonly layer: TiledAlphaMaskLayer;
+  readonly sourceRgba: Uint8ClampedArray;
+  readonly x0: number;
+  readonly y0: number;
+  readonly x1: number;
+  readonly y1: number;
+  readonly radiusPx: number;
+  readonly hardness: number;
+  readonly targetRgb: readonly [number, number, number];
+  readonly tolerance: number;
+  readonly mode?: 'erase' | 'restore';
+  readonly prevSnapshots?: Map<number, Uint8Array>;
+}): Set<number> {
+  const {
+    layer,
+    sourceRgba,
+    x0,
+    y0,
+    x1,
+    y1,
+    radiusPx,
+    hardness,
+    targetRgb,
+    tolerance,
+    mode = 'erase',
+    prevSnapshots,
+  } = params;
+
+  const r = Math.max(0.5, radiusPx);
+  const hard = Math.max(0, Math.min(1, hardness));
+  const minX = Math.max(0, Math.floor(Math.min(x0, x1) - r));
+  const maxX = Math.min(layer.width - 1, Math.ceil(Math.max(x0, x1) + r));
+  const minY = Math.max(0, Math.floor(Math.min(y0, y1) - r));
+  const maxY = Math.min(layer.height - 1, Math.ceil(Math.max(y0, y1) + r));
+
+  const touchedTiles = new Set<number>();
+  if (maxX < minX || maxY < minY) return touchedTiles;
+
+  const [tr, tg, tb] = targetRgb;
+  const hardColorDist = Math.max(10, (tolerance / 100) * 190);
+  const softColorSpan = Math.max(12, hardColorDist * 0.45);
+  const maxColorDist = hardColorDist + softColorSpan;
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const segLenSq = dx * dx + dy * dy;
+  const innerR = r * hard;
+  const featherSpan = Math.max(1e-4, r - innerR);
+
+  const tx0 = Math.floor(minX / layer.tileSize);
+  const tx1 = Math.floor(maxX / layer.tileSize);
+  const ty0 = Math.floor(minY / layer.tileSize);
+  const ty1 = Math.floor(maxY / layer.tileSize);
+
+  for (let ty = ty0; ty <= ty1; ty += 1) {
+    for (let tx = tx0; tx <= tx1; tx += 1) {
+      const tileIndex = ty * layer.tilesX + tx;
+      const dims = getTileDims(layer, tileIndex);
+      const tile = layer.tiles[tileIndex];
+
+      const startX = Math.max(minX, dims.x0);
+      const endX = Math.min(maxX, dims.x0 + dims.tw - 1);
+      const startY = Math.max(minY, dims.y0);
+      const endY = Math.min(maxY, dims.y0 + dims.th - 1);
+
+      let tileModified = false;
+
+      for (let py = startY; py <= endY; py += 1) {
+        const ry = py - dims.y0;
+        const rowOff = ry * dims.tw;
+        const srcRow = py * layer.width;
+        const pdy = py + 0.5 - y0;
+
+        for (let px = startX; px <= endX; px += 1) {
+          const pdx = px + 0.5 - x0;
+          const t =
+            segLenSq > 1e-6 ? Math.max(0, Math.min(1, (pdx * dx + pdy * dy) / segLenSq)) : 0;
+          const cx = x0 + dx * t;
+          const cy = y0 + dy * t;
+          const dist = Math.hypot(px + 0.5 - cx, py + 0.5 - cy);
+          if (dist > r) continue;
+
+          const p4 = (srcRow + px) * 4;
+          const dr = sourceRgba[p4] - tr;
+          const dg = sourceRgba[p4 + 1] - tg;
+          const db = sourceRgba[p4 + 2] - tb;
+          // Chroma-sensitive distance preserves crisp subject edges
+          const avgDiff = (dr + dg + db) / 3;
+          const chromaDist = Math.hypot(dr - avgDiff, dg - avgDiff, db - avgDiff);
+          const colorDist = Math.hypot(chromaDist * 1.28, Math.abs(avgDiff) * 0.72);
+          if (colorDist > maxColorDist) continue;
+
+          const spatialWeight =
+            dist <= innerR ? 1 : Math.max(0, Math.min(1, 1 - (dist - innerR) / featherSpan));
+          const colorWeight =
+            colorDist <= hardColorDist
+              ? 1
+              : Math.max(0, Math.min(1, 1 - (colorDist - hardColorDist) / softColorSpan));
+          const weight = spatialWeight * colorWeight;
+          if (weight <= 0.01) continue;
 
           const rx = px - dims.x0;
           const cur = tile[rowOff + rx];

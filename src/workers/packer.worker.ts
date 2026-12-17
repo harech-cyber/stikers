@@ -17,6 +17,7 @@ export type PackerWorkerRequest =
       readonly items: readonly ContourPackItemInput[];
       readonly config: PackConfig;
       readonly effort: PackEffortLevel;
+      readonly priorityIds?: readonly string[];
     }
   | {
       readonly type: 'cancel';
@@ -47,10 +48,11 @@ self.onmessage = async (event: MessageEvent<PackerWorkerRequest>) => {
     return;
   }
 
-  const { requestId, items, config, effort } = req;
+  const { requestId, items, config, effort, priorityIds } = req;
   try {
     const result = await packStickersContourAsync(items, config, {
       effort,
+      priorityIds,
       isCancelled: () => cancelledIds.has(requestId),
       onProgress: (progress) => {
         const progMsg: PackerWorkerResponse = {

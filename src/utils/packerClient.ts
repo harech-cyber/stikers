@@ -71,10 +71,12 @@ export function startPackInWorker(
   config: PackConfig,
   options: {
     readonly effort?: PackEffortLevel;
+    readonly priorityIds?: readonly string[];
     readonly onProgress?: (pct: number) => void;
   } = {},
 ): PackWorkerJobHandle {
   const effort = options.effort ?? 'balanced';
+  const priorityIds = options.priorityIds;
   const requestId = `pack-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const worker = getPackerWorker();
 
@@ -82,6 +84,7 @@ export function startPackInWorker(
     let cancelled = false;
     const promise = packStickersContourAsync(items, config, {
       effort,
+      priorityIds,
       isCancelled: () => cancelled,
       onProgress: options.onProgress,
     }).catch((err) => {
@@ -135,6 +138,7 @@ export function startPackInWorker(
       items,
       config,
       effort,
+      priorityIds,
     };
     worker.postMessage(req);
   }).catch((err) => {

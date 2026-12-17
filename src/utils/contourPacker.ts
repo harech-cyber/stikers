@@ -453,9 +453,14 @@ type ContourSortOrder = 'area-desc' | 'maxside-desc' | 'perimeter-desc' | 'solid
 function sortContourItems(
   items: readonly ContourPackItemInput[],
   order: ContourSortOrder,
+  prioritySet?: ReadonlySet<string>,
 ): ContourPackItemInput[] {
   const copy = [...items];
   copy.sort((a, b) => {
+    const prioA = prioritySet?.has(a.id) ? 1 : 0;
+    const prioB = prioritySet?.has(b.id) ? 1 : 0;
+    if (prioA !== prioB) return prioB - prioA;
+
     const areaA = a.widthMm * a.heightMm;
     const areaB = b.widthMm * b.heightMm;
     const maxA = Math.max(a.widthMm, a.heightMm);
@@ -479,6 +484,7 @@ function sortContourItems(
 export interface ContourPackOptions {
   readonly effort?: PackEffortLevel;
   readonly cellSizeMm?: number;
+  readonly priorityIds?: readonly string[];
   readonly isCancelled?: () => boolean;
   readonly onProgress?: (pct: number) => void;
   readonly yieldFn?: () => Promise<void>;
@@ -551,8 +557,11 @@ export async function packStickersContourAsync(
 
   const strideCells = effort === 'instant' ? 2 : 1;
 
-  let bestResult: PackResult = rectFallback;
-  let bestLastMaxY = computeContourLastPageMaxY(rectFallback.placements, config.marginMm);
+  const prioritySet =
+    options.priorityIds && options.priorityIds.length > 0 ? new Set(options.priorityIds) : undefined;
+
+  let bestContourResult: PackResult | null = null;
+  let bestContourLastMaxY = Infinity;
 
   let lastYieldTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const maybeYield = async () => {
@@ -571,7 +580,7 @@ export async function packStickersContourAsync(
 
   for (let sIdx = 0; sIdx < sortOrders.length; sIdx += 1) {
     const order = sortOrders[sIdx];
-    const ordered = sortContourItems(items, order);
+    const ordered = sortContourItems(items, order, prioritySet);
     const grids: OccupancyGrid[] = [];
     const placements: PackedPlacement[] = [];
 
@@ -737,16 +746,20 @@ export async function packStickersContourAsync(
     };
 
     if (
-      candidateResult.pageCount < bestResult.pageCount ||
-      (candidateResult.pageCount === bestResult.pageCount && candMaxY < bestLastMaxY - 0.5)
+      !bestContourResult ||
+      candidateResult.pageCount < bestContourResult.pageCount ||
+      (candidateResult.pageCount === bestContourResult.pageCount && candMaxY < bestContourLastMaxY)
     ) {
-      bestResult = candidateResult;
-      bestLastMaxY = candMaxY;
+      bestContourResult = candidateResult;
+      bestContourLastMaxY = candMaxY;
     }
   }
 
   options.onProgress?.(100);
-  return bestResult;
+  if (bestContourResult && bestContourResult.pageCount <= rectFallback.pageCount) {
+    return bestContourResult;
+  }
+  return bestContourResult ?? rectFallback;
 }
 
 function computeContourLastPageMaxY(
@@ -1202,3 +1215,164 @@ export async function scaleAllPlacementsToFillSheet(
     scaleFactor: Math.round(bestScale * 100) / 100,
   };
 }
+
+export interface PriorityOverflowReport {
+  readonly targetId: string;
+  readonly requestedWidthMm: number;
+  readonly requestedHeightMm: number;
+  readonly maxFitWidthMm: number;
+  readonly maxFitHeightMm: number;
+  readonly maxPageWidthMm: number;
+  readonly maxPageHeightMm: number;
+  readonly fitsSingleSheetWithRemoval: boolean;
+  readonly smallestRemovalIds: readonly string[];
+  readonly overflowCount: number;
+}
+
+/**
+ * Rearranges all stickers on the active sheet while strictly keeping `priorityId` at its exact
+ * requested dimensions (`widthMm x heightMm`).
+ * - If all stickers fit cleanly onto 1 sheet around the enlarged sticker, returns `fitsOnOnePage: true`.
+ * - If all stickers CANNOT fit together on 1 sheet at that enlarged size, NEVER silently shrinks the
+ *   enlarged sticker; instead returns `fitsOnOnePage: false` alongside exact overflow sizing diagnostics
+ *   (`maxFitWidthMm x maxFitHeightMm`, `smallestRemovalIds`, and `overflowCount`).
+ */
+export async function planSheetWithPriorityStickerAsync(
+  items: readonly ContourPackItemInput[],
+  priorityId: string,
+  config: PackConfig,
+  effort: PackEffortLevel = 'balanced',
+): Promise<{
+  readonly fitsOnOnePage: boolean;
+  readonly result: PackResult;
+  readonly overflowReport: PriorityOverflowReport | null;
+}> {
+  const target = items.find((it) => it.id === priorityId);
+  if (!target || items.length === 0) {
+    const res = await packStickersContourAsync(items, config, { effort });
+    return { fitsOnOnePage: res.pageCount <= 1, result: res, overflowReport: null };
+  }
+
+  const usableW = Math.max(1, config.pageWidthMm - config.marginMm * 2);
+  const usableH = Math.max(1, config.pageHeightMm - config.marginMm * 2);
+
+  const checkResultFitsSinglePage = (res: PackResult): boolean => {
+    if (res.pageCount !== 1) return false;
+    for (const p of res.placements) {
+      if (isOutsideMargins(p, config.pageWidthMm, config.pageHeightMm, config.marginMm)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const fullResult = await packStickersContourAsync(items, config, {
+    effort,
+    priorityIds: [priorityId],
+  });
+
+  if (checkResultFitsSinglePage(fullResult)) {
+    return {
+      fitsOnOnePage: true,
+      result: fullResult,
+      overflowReport: null,
+    };
+  }
+
+  // Binary search maximum uniform scale s in [0.1, 1] for target sticker such that target(s) + others fit on 1 page
+  const minDim = Math.max(8, Math.min(target.widthMm, target.heightMm));
+  const minScale = Math.min(0.95, 8 / Math.max(8, minDim));
+  let lo = minScale;
+  let hi = 1.0;
+  let bestScale = 0;
+
+  for (let iter = 0; iter < 8; iter += 1) {
+    const mid = (lo + hi) / 2;
+    const candidateItems: ContourPackItemInput[] = items.map((it) =>
+      it.id === priorityId
+        ? {
+            ...it,
+            widthMm: Math.round(target.widthMm * mid * 10) / 10,
+            heightMm: Math.round(target.heightMm * mid * 10) / 10,
+          }
+        : it,
+    );
+    const candPack = await packStickersContourAsync(candidateItems, config, {
+      effort: 'instant',
+      priorityIds: [priorityId],
+    });
+    if (checkResultFitsSinglePage(candPack)) {
+      lo = mid;
+      bestScale = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  const maxFitWidthMm =
+    bestScale > 0
+      ? Math.max(8, Math.floor(target.widthMm * bestScale * 10) / 10)
+      : Math.max(8, Math.floor(Math.min(target.widthMm, usableW) * 10) / 10);
+  const maxFitHeightMm =
+    bestScale > 0
+      ? Math.max(8, Math.floor(target.heightMm * bestScale * 10) / 10)
+      : Math.max(8, Math.floor(Math.min(target.heightMm, usableH) * 10) / 10);
+
+  // Check whether dropping smallest non-priority items allows keeping target at full requested size
+  const othersByAreaAsc = items
+    .filter((it) => it.id !== priorityId)
+    .sort((a, b) => a.widthMm * a.heightMm - b.widthMm * b.heightMm);
+
+  let smallestRemovalIds: string[] = [];
+  let fitsSingleSheetWithRemoval = false;
+  const pageZeroIds = new Set(
+    fullResult.placements.filter((p) => p.pageIndex === 0).map((p) => p.id),
+  );
+  const overflowPlacements = fullResult.placements.filter((p) => p.pageIndex > 0);
+  const overflowCount = Math.max(overflowPlacements.length, items.length > 1 && fullResult.pageCount > 1 ? 1 : 0);
+
+  // First test dropping overflow items directly if target fits alone inside margins
+  const targetPlaced = fullResult.placements.find((p) => p.id === priorityId);
+  const targetInsidePage =
+    targetPlaced !== undefined &&
+    !isOutsideMargins(targetPlaced, config.pageWidthMm, config.pageHeightMm, config.marginMm);
+
+  if (targetInsidePage && othersByAreaAsc.length > 0) {
+    // Drop smallest items one by one until target + remainder fit on 1 sheet
+    for (let dropCount = 1; dropCount <= Math.min(othersByAreaAsc.length, 6); dropCount += 1) {
+      const dropped = new Set(othersByAreaAsc.slice(0, dropCount).map((it) => it.id));
+      const reduced = items.filter((it) => !dropped.has(it.id));
+      const reducedPack = await packStickersContourAsync(reduced, config, {
+        effort: 'instant',
+        priorityIds: [priorityId],
+      });
+      if (checkResultFitsSinglePage(reducedPack)) {
+        smallestRemovalIds = Array.from(dropped);
+        fitsSingleSheetWithRemoval = true;
+        break;
+      }
+    }
+    if (!fitsSingleSheetWithRemoval && overflowPlacements.length > 0 && pageZeroIds.has(priorityId)) {
+      smallestRemovalIds = overflowPlacements.map((p) => p.id);
+      fitsSingleSheetWithRemoval = true;
+    }
+  }
+
+  return {
+    fitsOnOnePage: false,
+    result: fullResult,
+    overflowReport: {
+      targetId: priorityId,
+      requestedWidthMm: target.widthMm,
+      requestedHeightMm: target.heightMm,
+      maxFitWidthMm,
+      maxFitHeightMm,
+      maxPageWidthMm: Math.round(usableW * 10) / 10,
+      maxPageHeightMm: Math.round(usableH * 10) / 10,
+      fitsSingleSheetWithRemoval,
+      smallestRemovalIds,
+      overflowCount,
+    },
+  };
+}
+

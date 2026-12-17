@@ -229,6 +229,12 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
   const autoArrange = useStudioStore((s) => s.autoArrange);
   const rearrangeEverything = useStudioStore((s) => s.rearrangeEverything);
   const fitOrRepackAfterEnlarge = useStudioStore((s) => s.fitOrRepackAfterEnlarge);
+  const sheetOverflowReport = useStudioStore((s) => s.sheetOverflowReport);
+  const clearOverflowReport = useStudioStore((s) => s.clearOverflowReport);
+  const applyOverflowFitSize = useStudioStore((s) => s.applyOverflowFitSize);
+  const moveOverflowToNextSheet = useStudioStore((s) => s.moveOverflowToNextSheet);
+  const removeSmallestToFit = useStudioStore((s) => s.removeSmallestToFit);
+  const rotatePlacement = useStudioStore((s) => s.rotatePlacement);
   const applyPrecisionCutoutResult = useStudioStore((s) => s.applyPrecisionCutoutResult);
   const setCutoutWhiteBorder = useStudioStore((s) => s.setCutoutWhiteBorder);
   const applyShapeMaskToInbox = useStudioStore((s) => s.applyShapeMaskToInbox);
@@ -561,6 +567,37 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
       showToast(t.system.packSuccessNotice, 'success');
     }
   }, [rearrangeEverything, t.studio.sheetPrefix, showToast, t.system.packSuccessNotice]);
+
+  const handleEnlargeFit = useCallback(
+    (placementId: string) => {
+      void fitOrRepackAfterEnlarge(placementId, { sheetPrefix: t.studio.sheetPrefix }).then(
+        (outcome) => {
+          if (outcome === 'repacked') {
+            showToast(ui.enlargeSavedHint, 'info');
+          }
+        },
+      );
+    },
+    [fitOrRepackAfterEnlarge, t.studio.sheetPrefix, showToast, ui.enlargeSavedHint],
+  );
+
+  const handleQuickResizeSelected = useCallback(
+    (deltaMm: number) => {
+      if (!selectedPlacement || selectedPlacement.locked) return;
+      const nextW = Math.max(10, Math.round((selectedPlacement.widthMm + deltaMm) * 10) / 10);
+      if (selectedPlacement.aspectLocked && selectedPlacement.widthMm > 0) {
+        const ratio = selectedPlacement.heightMm / selectedPlacement.widthMm;
+        const nextH = Math.max(10, Math.round(nextW * ratio * 10) / 10);
+        updatePlacement(selectedPlacement.id, { widthMm: nextW, heightMm: nextH });
+      } else {
+        updatePlacement(selectedPlacement.id, { widthMm: nextW });
+      }
+      if (deltaMm > 0 || sheetOverflowReport?.placementId === selectedPlacement.id) {
+        handleEnlargeFit(selectedPlacement.id);
+      }
+    },
+    [selectedPlacement, updatePlacement, sheetOverflowReport?.placementId, handleEnlargeFit],
+  );
 
   const handleRemoveBackground = useCallback(
     async (mode: CutoutRemovalMode = 'auto') => {
@@ -1257,9 +1294,9 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                   {/* Packing Action Bar & Live Paper Stats */}
                   <div
                     data-testid="sheet-packing-bar"
-                    className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-1.5 lg:gap-2"
+                    className="flex flex-row items-center justify-between gap-1.5 lg:gap-2 overflow-x-auto pb-0.5 lg:pb-0"
                   >
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-nowrap lg:flex-wrap items-center gap-1.5 shrink-0">
                       <span className="hidden lg:inline-flex">
                         <Button
                           variant="primary"
@@ -1285,21 +1322,21 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                             showToast(t.system.packingCancelledNotice, 'info');
                           }}
                           data-testid="cancel-packing-button"
+                          className="min-h-[36px] lg:min-h-[40px] shrink-0"
                         >
                           {t.studio.cancelPackingAction}
                         </Button>
                       )}
 
-                      <Button
-                        variant="secondary"
-                        size="sm"
+                      <button
+                        type="button"
                         disabled={totalPlacementsCount === 0 || isPacking}
                         onClick={() => void handleRearrangeEverything()}
                         data-testid="rearrange-everything-button"
-                        className="flex-1 sm:flex-initial"
+                        className="min-h-[36px] lg:min-h-[44px] px-2.5 lg:px-3 rounded-[12px] lg:rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-2)] text-[11px] lg:text-xs font-semibold text-[var(--color-text)] whitespace-nowrap shrink-0 cursor-pointer active:scale-[0.98] disabled:opacity-45 disabled:pointer-events-none"
                       >
                         {t.studio.rearrangeEverythingAction}
-                      </Button>
+                      </button>
 
                       <button
                         type="button"
@@ -1307,7 +1344,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                         aria-pressed={project.stableMode}
                         title={t.studio.stableModeHint}
                         data-testid="stable-mode-toggle"
-                        className={`min-h-[44px] px-3 rounded-[14px] border text-xs font-semibold active:scale-[0.98] transition-[color,background-color,border-color,transform] cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-2 shrink-0 ${
+                        className={`min-h-[36px] lg:min-h-[44px] px-2.5 lg:px-3 rounded-[12px] lg:rounded-[14px] border text-[11px] lg:text-xs font-semibold active:scale-[0.98] transition-[color,background-color,border-color,transform] cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1.5 shrink-0 ${
                           project.stableMode
                             ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
                             : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text)]/80 hover:border-[var(--color-primary)]/50 hover:text-[var(--color-text)]'
@@ -1326,7 +1363,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                         role="group"
                         aria-label={t.studio.packEffortLabel}
                         data-testid="pack-effort-selector"
-                        className="grid grid-cols-3 sm:inline-flex items-center gap-0.5 p-0.5 rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] w-full sm:w-auto shrink-0"
+                        className="inline-flex items-center gap-0.5 p-0.5 rounded-[12px] lg:rounded-[14px] border border-[var(--color-border)] bg-[var(--color-surface)] shrink-0"
                       >
                         {(
                           [
@@ -1344,7 +1381,7 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                               onClick={() => setPackEffort(opt.id)}
                               aria-pressed={active}
                               data-testid={`pack-effort-${opt.id}`}
-                              className={`min-h-[40px] lg:min-h-[44px] px-2.5 rounded-[10px] text-xs font-semibold active:scale-[0.97] transition-[color,background-color,transform] cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:pointer-events-none ${
+                              className={`min-h-[32px] lg:min-h-[44px] px-2 lg:px-2.5 rounded-[10px] text-[11px] lg:text-xs font-semibold active:scale-[0.97] transition-[color,background-color,transform] cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:pointer-events-none ${
                                 active
                                   ? 'bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
                                   : 'text-[var(--color-text)]/80 hover:text-[var(--color-text)] hover:bg-[var(--color-hover-bg)]'
@@ -1728,64 +1765,110 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                       {!markUsedAreaMode && selectedPlacement && (
                         <div
                           data-testid="mobile-sheet-edge-strip"
-                          className="lg:hidden shrink-0 px-2.5 py-1.5 bg-[var(--color-surface)] border-b border-[var(--color-border)] flex items-center justify-between gap-1.5"
+                          className="lg:hidden shrink-0 px-2.5 py-1.5 bg-[var(--color-surface)] border-b border-[var(--color-border)] flex flex-col gap-1.5"
                         >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <button
+                                type="button"
+                                disabled={selectedPlacement.locked || selectedPlacement.widthMm <= 10.5}
+                                onClick={() => handleQuickResizeSelected(-5)}
+                                aria-label={`${ui.inspectorSize} -5 ${t.studio.mmUnit}`}
+                                data-testid="mobile-size-minus"
+                                className="min-h-[36px] min-w-[36px] px-1.5 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-xs font-bold tabular-nums text-[var(--color-text)] cursor-pointer active:scale-95 disabled:opacity-45"
+                              >
+                                −5
+                              </button>
+                              <span
+                                dir="ltr"
+                                data-testid="mobile-sheet-selected-dims"
+                                className="px-1.5 text-[11px] font-bold tabular-nums text-[var(--color-primary)] whitespace-nowrap"
+                              >
+                                {selectedPlacement.widthMm}×{selectedPlacement.heightMm}{' '}
+                                {t.studio.mmUnit}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={selectedPlacement.locked}
+                                onClick={() => handleQuickResizeSelected(5)}
+                                aria-label={`${ui.inspectorSize} +5 ${t.studio.mmUnit}`}
+                                data-testid="mobile-size-plus"
+                                className="min-h-[36px] min-w-[36px] px-1.5 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-xs font-bold tabular-nums text-[var(--color-text)] cursor-pointer active:scale-95 disabled:opacity-45"
+                              >
+                                +5
+                              </button>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={selectedPlacement.locked}
+                                onClick={() => rotatePlacement(selectedPlacement.id, 90)}
+                                aria-label={t.studio.rotateRight}
+                                data-testid="mobile-sheet-rotate-90"
+                                className="min-h-[36px] min-w-[36px] px-1.5 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-xs font-semibold text-[var(--color-text)] cursor-pointer active:scale-95 disabled:opacity-45"
+                              >
+                                ↻
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setLabInboxId(selectedPlacement.inboxId)}
+                                data-testid="mobile-sheet-manual-edit"
+                                className="min-h-[36px] px-2 rounded-[8px] border border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] text-[var(--color-primary)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer active:scale-95 whitespace-nowrap"
+                              >
+                                <IconWand size={12} />
+                                <span>{ui.manualEditAction}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={selectedPlacement.locked}
+                                onClick={() => handleDeletePlacementWithUndo(selectedPlacement.id)}
+                                aria-label={t.studio.deleteAction}
+                                data-testid="mobile-sheet-delete-sticker"
+                                className="min-h-[36px] min-w-[36px] rounded-[8px] text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] inline-flex items-center justify-center cursor-pointer active:scale-95 disabled:opacity-45"
+                              >
+                                <IconTrash size={14} />
+                              </button>
+                            </div>
+                          </div>
+
                           <div className="flex items-center gap-1 min-w-0">
                             <span className="text-[11px] font-semibold text-[var(--color-text-muted)] whitespace-nowrap">
                               {ui.inspectorStyle} ({t.studio.mmUnit}):
                             </span>
-                            {QUICK_BORDER_PRESETS_MM.map((preset) => {
-                              const placedItem = inboxItems.find(
-                                (i) => i.id === selectedPlacement.inboxId,
-                              );
-                              const placedSticker = stickerMap.get(selectedPlacement.inboxId);
-                              const curBorder =
-                                selectedPlacement.whiteBorderMm ??
-                                resolveDefaultWhiteBorderMm(placedItem, placedSticker);
-                              const active = Math.abs(curBorder - preset) < 0.05;
-                              return (
-                                <button
-                                  key={preset}
-                                  type="button"
-                                  disabled={selectedPlacement.locked}
-                                  onClick={() =>
-                                    updatePlacement(selectedPlacement.id, {
-                                      whiteBorderMm: preset,
-                                    })
-                                  }
-                                  aria-pressed={active}
-                                  data-testid={`mobile-sheet-border-${preset}`}
-                                  className={`min-h-[34px] min-w-[30px] px-1.5 rounded-[8px] border text-[11px] font-semibold tabular-nums cursor-pointer active:scale-95 disabled:opacity-45 ${
-                                    active
-                                      ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
-                                      : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]'
-                                  }`}
-                                >
-                                  {preset}
-                                </button>
-                              );
-                            })}
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => setLabInboxId(selectedPlacement.inboxId)}
-                              data-testid="mobile-sheet-manual-edit"
-                              className="min-h-[34px] px-2 rounded-[8px] border border-[var(--color-primary)]/40 bg-[var(--color-accent-soft)] text-[var(--color-primary)] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer active:scale-95 whitespace-nowrap"
-                            >
-                              <IconWand size={12} />
-                              <span>{ui.manualEditAction}</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={selectedPlacement.locked}
-                              onClick={() => handleDeletePlacementWithUndo(selectedPlacement.id)}
-                              aria-label={t.studio.deleteAction}
-                              data-testid="mobile-sheet-delete-sticker"
-                              className="min-h-[34px] min-w-[34px] rounded-[8px] text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] inline-flex items-center justify-center cursor-pointer active:scale-95 disabled:opacity-45"
-                            >
-                              <IconTrash size={14} />
-                            </button>
+                            <div className="grid grid-cols-4 gap-1 flex-1">
+                              {QUICK_BORDER_PRESETS_MM.map((preset) => {
+                                const placedItem = inboxItems.find(
+                                  (i) => i.id === selectedPlacement.inboxId,
+                                );
+                                const placedSticker = stickerMap.get(selectedPlacement.inboxId);
+                                const curBorder =
+                                  selectedPlacement.whiteBorderMm ??
+                                  resolveDefaultWhiteBorderMm(placedItem, placedSticker);
+                                const active = Math.abs(curBorder - preset) < 0.05;
+                                return (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    disabled={selectedPlacement.locked}
+                                    onClick={() =>
+                                      updatePlacement(selectedPlacement.id, {
+                                        whiteBorderMm: preset,
+                                      })
+                                    }
+                                    aria-pressed={active}
+                                    data-testid={`mobile-sheet-border-${preset}`}
+                                    className={`min-h-[32px] px-1.5 rounded-[8px] border text-[11px] font-semibold tabular-nums cursor-pointer active:scale-95 disabled:opacity-45 ${
+                                      active
+                                        ? 'border-[var(--color-primary)] bg-[var(--color-accent-soft)] text-[var(--color-primary)]'
+                                        : 'border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-text)]'
+                                    }`}
+                                  >
+                                    {preset === 0 ? ui.borderNone : preset}
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
                         </div>
                       )}
@@ -1797,15 +1880,137 @@ export function StudioScreen({ onBackHome }: StudioScreenProps) {
                           stickers={stickers}
                           selectedPlacementId={selectedPlacementId}
                           highlightedPocket={hoveredChipPocket}
-                          hasTopOverlay={markUsedAreaMode}
+                          hasTopOverlay={markUsedAreaMode || Boolean(sheetOverflowReport && sheetOverflowReport.sheetId === activeSheet.id)}
                           markUsedAreaMode={markUsedAreaMode}
                           onSelectPlacement={selectPlacement}
                           onUpdatePlacement={updatePlacement}
-                          onEnlargeEnd={(id) => void fitOrRepackAfterEnlarge(id, packCallbacks)}
+                          onEnlargeEnd={handleEnlargeFit}
                           onDoubleTapPlacement={(inboxId) => setLabInboxId(inboxId)}
                           onAddUsedArea={addUsedArea}
                           onRemoveUsedArea={removeUsedArea}
                         />
+
+                        {sheetOverflowReport && sheetOverflowReport.sheetId === activeSheet.id && (
+                          <div className="pointer-events-none absolute inset-x-3 sm:inset-x-5 top-2 z-30 flex justify-center">
+                            <section
+                              role="region"
+                              aria-label={ui.overflowAdvisorTitle}
+                              data-testid="sheet-overflow-advisor"
+                              className="pointer-events-auto w-full max-w-lg max-h-[65vh] overflow-y-auto rounded-[16px] border border-[var(--color-warn-border)] bg-[var(--color-surface)] p-3 shadow-[var(--shadow-elevated)] flex flex-col gap-2"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex flex-col gap-0.5">
+                                  <h3 className="text-xs sm:text-sm font-bold text-[var(--color-text)] leading-snug">
+                                    {ui.overflowAdvisorTitle}
+                                  </h3>
+                                  <p className="text-[11px] text-[var(--color-text-muted)] truncate">
+                                    {sheetOverflowReport.stickerName}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={clearOverflowReport}
+                                  aria-label={t.studio.closeDialog}
+                                  data-testid="overflow-dismiss"
+                                  className="min-h-[36px] min-w-[36px] rounded-[10px] text-[var(--color-text-muted)] hover:text-[var(--color-text)] hover:bg-[var(--color-surface-2)] inline-flex items-center justify-center shrink-0 cursor-pointer"
+                                >
+                                  <IconClose size={15} />
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-2 gap-2">
+                                <div className="rounded-[10px] border border-[var(--color-border)] bg-[var(--color-surface-2)] px-2.5 py-1.5 flex flex-col gap-0.5">
+                                  <span className="text-[10px] text-[var(--color-text-muted)]">
+                                    {ui.overflowRequestedLabel}
+                                  </span>
+                                  <span
+                                    dir="ltr"
+                                    data-testid="overflow-requested-dims"
+                                    className="text-xs font-bold tabular-nums text-[var(--color-text)]"
+                                  >
+                                    {sheetOverflowReport.requestedWidthMm} ×{' '}
+                                    {sheetOverflowReport.requestedHeightMm} {t.studio.mmUnit}
+                                  </span>
+                                </div>
+                                <div className="rounded-[10px] border border-[var(--color-primary)]/35 bg-[var(--color-accent-soft)] px-2.5 py-1.5 flex flex-col gap-0.5">
+                                  <span className="text-[10px] text-[var(--color-primary)]">
+                                    {sheetOverflowReport.requestedWidthMm >
+                                      sheetOverflowReport.maxPageWidthMm + 0.5 ||
+                                    sheetOverflowReport.requestedHeightMm >
+                                      sheetOverflowReport.maxPageHeightMm + 0.5
+                                      ? ui.overflowSinglePageMaxLabel
+                                      : ui.overflowMaxFitLabel}
+                                  </span>
+                                  <span
+                                    dir="ltr"
+                                    data-testid="overflow-max-fit-dims"
+                                    className="text-xs font-bold tabular-nums text-[var(--color-primary)]"
+                                  >
+                                    {sheetOverflowReport.requestedWidthMm >
+                                      sheetOverflowReport.maxPageWidthMm + 0.5 ||
+                                    sheetOverflowReport.requestedHeightMm >
+                                      sheetOverflowReport.maxPageHeightMm + 0.5
+                                      ? `${sheetOverflowReport.maxPageWidthMm} × ${sheetOverflowReport.maxPageHeightMm}`
+                                      : `${sheetOverflowReport.maxFitWidthMm} × ${sheetOverflowReport.maxFitHeightMm}`}{' '}
+                                    {t.studio.mmUnit}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  disabled={isPacking}
+                                  onClick={() =>
+                                    void applyOverflowFitSize({ sheetPrefix: t.studio.sheetPrefix })
+                                  }
+                                  data-testid="overflow-apply-fit-size"
+                                  className="text-xs"
+                                >
+                                  {ui.overflowApplyFitAction
+                                    .replace('{w}', String(sheetOverflowReport.maxFitWidthMm))
+                                    .replace('{h}', String(sheetOverflowReport.maxFitHeightMm))}
+                                </Button>
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={isPacking}
+                                  onClick={() =>
+                                    moveOverflowToNextSheet({ sheetPrefix: t.studio.sheetPrefix })
+                                  }
+                                  data-testid="overflow-move-next-sheet"
+                                  className="text-xs"
+                                >
+                                  {ui.overflowMoveSheetAction.replace(
+                                    '{n}',
+                                    String(Math.max(1, sheetOverflowReport.overflowCount)),
+                                  )}
+                                </Button>
+                                {sheetOverflowReport.fitsSingleSheetWithRemoval &&
+                                  sheetOverflowReport.smallestRemovalIds.length > 0 && (
+                                    <Button
+                                      variant="danger"
+                                      size="sm"
+                                      disabled={isPacking}
+                                      onClick={() =>
+                                        void removeSmallestToFit({
+                                          sheetPrefix: t.studio.sheetPrefix,
+                                        })
+                                      }
+                                      data-testid="overflow-remove-smallest"
+                                      className="text-xs"
+                                    >
+                                      {ui.overflowRemoveSmallestAction.replace(
+                                        '{n}',
+                                        String(sheetOverflowReport.smallestRemovalIds.length),
+                                      )}
+                                    </Button>
+                                  )}
+                              </div>
+                            </section>
+                          </div>
+                        )}
 
                         {markUsedAreaMode && (
                           <div

@@ -193,7 +193,13 @@ export function SheetControlsPanel({
       const targetId = pendingEnlargeIdRef.current;
       pendingEnlargeIdRef.current = null;
       if (targetId) {
-        void fitOrRepackAfterEnlarge(targetId, packCallbacks);
+        void fitOrRepackAfterEnlarge(targetId, { sheetPrefix: t.studio.sheetPrefix }).then(
+          (outcome) => {
+            if (outcome === 'repacked') {
+              showToast(ui.enlargeSavedHint, 'info');
+            }
+          },
+        );
       }
     }, 500);
   };
@@ -206,7 +212,13 @@ export function SheetControlsPanel({
     const targetId = pendingEnlargeIdRef.current;
     pendingEnlargeIdRef.current = null;
     if (targetId) {
-      void fitOrRepackAfterEnlarge(targetId, packCallbacks);
+      void fitOrRepackAfterEnlarge(targetId, { sheetPrefix: t.studio.sheetPrefix }).then(
+        (outcome) => {
+          if (outcome === 'repacked') {
+            showToast(ui.enlargeSavedHint, 'info');
+          }
+        },
+      );
     }
   };
 

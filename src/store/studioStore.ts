@@ -32,6 +32,7 @@ import {
   PackCancelledError,
   computeContourCollisions,
   growPlacementToFill,
+  planSheetWithPriorityStickerAsync,
   scaleAllPlacementsToFillSheet,
   type ContourMaskInput,
   type ContourPackItemInput,
@@ -40,7 +41,7 @@ import {
 import { triggerBlobDownload } from '../utils/exportPipeline';
 import type { FreeSpaceChipSuggestion } from '../utils/freeSpaceAnalyzer';
 import { buildLeftoverPresetFromSheet } from '../utils/leftoverPaper';
-import type { SheetObstacleMm } from '../utils/packer';
+import type { PackResult, SheetObstacleMm } from '../utils/packer';
 import { startPackInWorker, type PackWorkerJobHandle } from '../utils/packerClient';
 import { applyShapeMaskToBlob } from '../utils/shapeMasks';
 import {
@@ -90,6 +91,22 @@ export interface CutoutJobState {
   readonly errorMessage?: string;
 }
 
+export interface SheetOverflowReport {
+  readonly sheetId: string;
+  readonly placementId: string;
+  readonly stickerName: string;
+  readonly requestedWidthMm: number;
+  readonly requestedHeightMm: number;
+  readonly maxFitWidthMm: number;
+  readonly maxFitHeightMm: number;
+  readonly maxPageWidthMm: number;
+  readonly maxPageHeightMm: number;
+  readonly fitsSingleSheetWithRemoval: boolean;
+  readonly smallestRemovalIds: readonly string[];
+  readonly overflowCount: number;
+  readonly multiPagePreview: PackResult;
+}
+
 interface StudioStoreState {
   readonly project: ProjectRecord;
   readonly inboxItems: readonly InboxRecord[];
@@ -104,6 +121,8 @@ interface StudioStoreState {
   readonly isPacking: boolean;
   readonly packProgress: number | null;
   readonly storageError: string | null;
+  readonly userEnlargedIds: readonly string[];
+  readonly sheetOverflowReport: SheetOverflowReport | null;
 
   readonly hydrate: () => Promise<void>;
   readonly setActiveTab: (tab: StudioTab) => void;
@@ -172,7 +191,11 @@ interface StudioStoreState {
   readonly fitOrRepackAfterEnlarge: (
     placementId: string,
     options?: PackActionOptions,
-  ) => Promise<'in_place' | 'moved_self' | 'repacked'>;
+  ) => Promise<'in_place' | 'moved_self' | 'repacked' | 'overflow'>;
+  readonly clearOverflowReport: () => void;
+  readonly applyOverflowFitSize: (options?: PackActionOptions) => Promise<void>;
+  readonly moveOverflowToNextSheet: (options?: PackActionOptions) => void;
+  readonly removeSmallestToFit: (options?: PackActionOptions) => Promise<void>;
 
   // Phase 8 & Phase 9 actions
   readonly applyPrecisionCutoutResult: (params: {
@@ -366,6 +389,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
     isPacking: false,
     packProgress: null,
     storageError: null,
+    userEnlargedIds: [],
+    sheetOverflowReport: null,
 
     hydrate: async () => {
       if (get().isHydrating || get().isHydrated) return;
@@ -619,8 +644,8 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
           ...prev.cutoutJobs,
           [inboxId]: {
             status: 'running',
-            stage: 'downloading',
-            progress: 0,
+            stage: options?.mode === 'solid' ? 'processing' : 'downloading',
+            progress: options?.mode === 'solid' ? 60 : 0,
             engine: 'transformers-rmbg-1.4',
           },
         },
@@ -1626,6 +1651,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
         },
         {
           effort,
+          priorityIds: state.userEnlargedIds,
           onProgress: (pct) => {
             if (activePackHandle?.requestId === handle.requestId) {
               set({ packProgress: pct });
@@ -1640,6 +1666,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
         if (activePackHandle?.requestId === handle.requestId) {
           activePackHandle = null;
         }
+        set({ sheetOverflowReport: null });
 
         const prefix = options?.sheetPrefix ?? 'Sheet';
         const existingSheets = get().project.sheets;
@@ -1729,6 +1756,15 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
       const target = sheet.placements.find((p) => p.id === placementId);
       if (!target || target.locked) return 'in_place';
 
+      // Remember this placement as explicitly enlarged by user so auto-arrange keeps it prioritized at exact size
+      if (!state.userEnlargedIds.includes(placementId)) {
+        set((curr) => ({
+          userEnlargedIds: curr.userEnlargedIds.includes(placementId)
+            ? curr.userEnlargedIds
+            : [...curr.userEnlargedIds, placementId],
+        }));
+      }
+
       const others = sheet.placements.filter((p) => p.id !== placementId);
       const page = getPageDimensionsMm(sheet.paperSize, sheet.orientation);
 
@@ -1763,6 +1799,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
           );
 
       if (fitsInPlace) {
+        if (state.sheetOverflowReport?.placementId === placementId) {
+          set({ sheetOverflowReport: null });
+        }
         return 'in_place';
       }
 
@@ -1781,6 +1820,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
 
         if (cleanSpot) {
           set((curr) => ({
+            sheetOverflowReport: null,
             project: {
               ...mapActiveSheet(curr.project, (s) => ({
                 ...s,
@@ -1803,11 +1843,233 @@ export const useStudioStore = create<StudioStoreState>((set, get) => {
         }
       }
 
-      const packed = await get().rearrangeEverything({ sheetPrefix: options?.sheetPrefix });
-      if (packed) {
-        options?.onRepacked?.();
+      // Priority contour pack ONLY on the active sheet, strictly preserving the enlarged sticker's size!
+      const inboxMap = new Map(state.inboxItems.map((i) => [i.id, i]));
+      const stickerMap = new Map(state.stickers.map((s) => [s.inboxId, s]));
+      const items: ContourPackItemInput[] = sheet.placements.map((p) => ({
+        id: p.id,
+        inboxId: p.inboxId,
+        widthMm: p.widthMm,
+        heightMm: p.heightMm,
+        currentRotationDeg: p.rotationDeg,
+        lockOrientation: p.lockOrientation,
+        whiteBorderMm:
+          p.whiteBorderMm ??
+          resolveDefaultWhiteBorderMm(inboxMap.get(p.inboxId), stickerMap.get(p.inboxId)),
+        contourMask: masks.get(p.inboxId),
+      }));
+
+      set({ isPacking: true, packProgress: 20 });
+      try {
+        const effort: PackEffortLevel = state.project.packEffort ?? 'balanced';
+        const plan = await planSheetWithPriorityStickerAsync(
+          items,
+          placementId,
+          {
+            pageWidthMm: page.widthMm,
+            pageHeightMm: page.heightMm,
+            marginMm: sheet.marginMm,
+            gapMm: sheet.gapMm,
+            obstacles: sheet.usedAreas,
+          },
+          effort,
+        );
+
+        if (plan.fitsOnOnePage) {
+          const packedMap = new Map(plan.result.placements.map((p) => [p.id, p]));
+          set((curr) => ({
+            isPacking: false,
+            packProgress: null,
+            sheetOverflowReport: null,
+            project: {
+              ...mapActiveSheet(curr.project, (s) => ({
+                ...s,
+                placements: s.placements.map((orig) => {
+                  const packed = packedMap.get(orig.id);
+                  if (!packed) return orig;
+                  return {
+                    ...orig,
+                    xMm: packed.xMm,
+                    yMm: packed.yMm,
+                    widthMm: orig.id === placementId ? orig.widthMm : packed.widthMm,
+                    heightMm: orig.id === placementId ? orig.heightMm : packed.heightMm,
+                    rotationDeg: packed.rotationDeg,
+                  };
+                }),
+              })),
+              packStats: {
+                paperUsedPct: plan.result.paperUsedPct,
+                paperSavedPct: plan.result.paperSavedPct,
+              },
+              updatedAt: Date.now(),
+            },
+          }));
+          autosaveController.schedule();
+          options?.onRepacked?.();
+          return 'repacked';
+        }
+
+        // Cannot fit ALL stickers on 1 sheet with the enlarged sticker at requested size:
+        // NEVER silently shrink or split away! Keep all stickers on active sheet (placing Page-0 items cleanly)
+        // and surface exact required vs max-fit dimensions via SheetOverflowReport.
+        const pageZeroMap = new Map(
+          plan.result.placements.filter((p) => p.pageIndex === 0).map((p) => [p.id, p]),
+        );
+        const overflowFallbackMap = new Map(plan.result.placements.map((p) => [p.id, p]));
+        const inboxName = inboxMap.get(target.inboxId)?.name ?? 'Sticker';
+
+        set((curr) => ({
+          isPacking: false,
+          packProgress: null,
+          sheetOverflowReport: plan.overflowReport
+            ? {
+                sheetId: sheet.id,
+                placementId,
+                stickerName: inboxName,
+                requestedWidthMm: plan.overflowReport.requestedWidthMm,
+                requestedHeightMm: plan.overflowReport.requestedHeightMm,
+                maxFitWidthMm: plan.overflowReport.maxFitWidthMm,
+                maxFitHeightMm: plan.overflowReport.maxFitHeightMm,
+                maxPageWidthMm: plan.overflowReport.maxPageWidthMm,
+                maxPageHeightMm: plan.overflowReport.maxPageHeightMm,
+                fitsSingleSheetWithRemoval: plan.overflowReport.fitsSingleSheetWithRemoval,
+                smallestRemovalIds: plan.overflowReport.smallestRemovalIds,
+                overflowCount: plan.overflowReport.overflowCount,
+                multiPagePreview: plan.result,
+              }
+            : null,
+          project: {
+            ...mapActiveSheet(curr.project, (s) => ({
+              ...s,
+              placements: s.placements.map((orig) => {
+                const p0 = pageZeroMap.get(orig.id) ?? overflowFallbackMap.get(orig.id);
+                if (!p0) return orig;
+                return {
+                  ...orig,
+                  xMm: p0.xMm,
+                  yMm: p0.yMm,
+                  widthMm: orig.widthMm,
+                  heightMm: orig.heightMm,
+                  rotationDeg: p0.rotationDeg,
+                };
+              }),
+            })),
+            updatedAt: Date.now(),
+          },
+        }));
+        autosaveController.schedule();
+        return 'overflow';
+      } catch (err) {
+        console.error('Priority enlarge fit failed:', err);
+        set({ isPacking: false, packProgress: null });
+        return 'in_place';
       }
-      return 'repacked';
+    },
+
+    clearOverflowReport: () => {
+      set({ sheetOverflowReport: null });
+    },
+
+    applyOverflowFitSize: async (options) => {
+      const report = get().sheetOverflowReport;
+      if (!report) return;
+      get().updatePlacement(report.placementId, {
+        widthMm: report.maxFitWidthMm,
+        heightMm: report.maxFitHeightMm,
+      });
+      set({ sheetOverflowReport: null });
+      await get().fitOrRepackAfterEnlarge(report.placementId, options);
+    },
+
+    moveOverflowToNextSheet: (options) => {
+      const state = get();
+      const report = state.sheetOverflowReport;
+      if (!report) return;
+      const sourceSheet = state.project.sheets.find((s) => s.id === report.sheetId);
+      if (!sourceSheet) {
+        set({ sheetOverflowReport: null });
+        return;
+      }
+
+      const prefix = options?.sheetPrefix ?? 'Sheet';
+      const meta = new Map(sourceSheet.placements.map((p) => [p.id, p]));
+      const buckets: SheetStickerPlacement[][] = Array.from(
+        { length: Math.max(1, report.multiPagePreview.pageCount) },
+        () => [],
+      );
+      for (const packed of report.multiPagePreview.placements) {
+        const orig = meta.get(packed.id);
+        if (!orig) continue;
+        const targetBucket = buckets[packed.pageIndex] ?? buckets[0];
+        targetBucket.push({
+          ...orig,
+          xMm: packed.xMm,
+          yMm: packed.yMm,
+          widthMm: packed.widthMm,
+          heightMm: packed.heightMm,
+          rotationDeg: packed.rotationDeg,
+        });
+      }
+
+      const page0Placements = buckets[0] ?? [];
+      const extraBuckets = buckets.slice(1).filter((b) => b.length > 0);
+      const nextSheets: SheetPageRecord[] = [];
+      for (const sh of state.project.sheets) {
+        if (sh.id === sourceSheet.id) {
+          nextSheets.push({ ...sh, placements: page0Placements });
+          extraBuckets.forEach((b, idx) => {
+            nextSheets.push({
+              id: createId('sheet'),
+              name: `${prefix} ${state.project.sheets.length + idx + 1}`,
+              paperSize: sourceSheet.paperSize,
+              orientation: sourceSheet.orientation,
+              marginMm: sourceSheet.marginMm,
+              gapMm: sourceSheet.gapMm,
+              cutGuides: sourceSheet.cutGuides ?? true,
+              usedAreas: [],
+              placements: b,
+            });
+          });
+        } else {
+          nextSheets.push(sh);
+        }
+      }
+
+      set((curr) => ({
+        sheetOverflowReport: null,
+        selectedPlacementId: report.placementId,
+        project: {
+          ...curr.project,
+          activeSheetId: sourceSheet.id,
+          sheets: nextSheets,
+          packStats: {
+            paperUsedPct: report.multiPagePreview.paperUsedPct,
+            paperSavedPct: report.multiPagePreview.paperSavedPct,
+          },
+          updatedAt: Date.now(),
+        },
+      }));
+      autosaveController.schedule();
+    },
+
+    removeSmallestToFit: async (options) => {
+      const report = get().sheetOverflowReport;
+      if (!report || report.smallestRemovalIds.length === 0) return;
+      const dropSet = new Set(report.smallestRemovalIds);
+      set((curr) => ({
+        sheetOverflowReport: null,
+        selectedPlacementId: report.placementId,
+        project: {
+          ...mapActiveSheet(curr.project, (s) => ({
+            ...s,
+            placements: s.placements.filter((p) => !dropSet.has(p.id)),
+          })),
+          packStats: undefined,
+          updatedAt: Date.now(),
+        },
+      }));
+      autosaveController.schedule();
+      await get().fitOrRepackAfterEnlarge(report.placementId, options);
     },
 
     applyPrecisionCutoutResult: async ({

@@ -5,6 +5,7 @@ import {
   computeContourCollisions,
   growPlacementToFill,
   packStickersContourAsync,
+  planSheetWithPriorityStickerAsync,
   scaleAllPlacementsToFillSheet,
   type ContourMaskInput,
   type ContourPackItemInput,
@@ -223,5 +224,47 @@ test('packStickersContourAsync and computeContourCollisions respect partially-us
     topObstacle,
   );
   assert.equal(cols.bad.overlapping, true);
+});
+
+test('planSheetWithPriorityStickerAsync keeps enlarged sticker exact size and rearranges neighbors on 1 sheet', async () => {
+  const items: ContourPackItemInput[] = [
+    { id: 'big', widthMm: 120, heightMm: 120, currentRotationDeg: 0, lockOrientation: false },
+    { id: 's1', widthMm: 45, heightMm: 45, currentRotationDeg: 0, lockOrientation: false },
+    { id: 's2', widthMm: 45, heightMm: 45, currentRotationDeg: 0, lockOrientation: false },
+    { id: 's3', widthMm: 45, heightMm: 45, currentRotationDeg: 0, lockOrientation: false },
+  ];
+
+  const plan = await planSheetWithPriorityStickerAsync(items, 'big', A4_CONFIG, 'instant');
+  assert.equal(plan.fitsOnOnePage, true);
+  assert.equal(plan.overflowReport, null);
+  const packedBig = plan.result.placements.find((p) => p.id === 'big');
+  assert.ok(packedBig !== undefined);
+  assert.equal(packedBig.widthMm, 120);
+  assert.equal(packedBig.heightMm, 120);
+});
+
+test('planSheetWithPriorityStickerAsync reports exact max fit dims and removal candidates when single sheet overflows', async () => {
+  const items: ContourPackItemInput[] = [
+    { id: 'giant', widthMm: 185, heightMm: 200, currentRotationDeg: 0, lockOrientation: false },
+    { id: 'n1', widthMm: 70, heightMm: 70, currentRotationDeg: 0, lockOrientation: false },
+    { id: 'n2', widthMm: 70, heightMm: 70, currentRotationDeg: 0, lockOrientation: false },
+    { id: 'n3', widthMm: 70, heightMm: 70, currentRotationDeg: 0, lockOrientation: false },
+    { id: 'n4', widthMm: 70, heightMm: 70, currentRotationDeg: 0, lockOrientation: false },
+  ];
+
+  const plan = await planSheetWithPriorityStickerAsync(items, 'giant', A4_CONFIG, 'instant');
+  assert.equal(plan.fitsOnOnePage, false);
+  assert.ok(plan.overflowReport !== null);
+  assert.equal(plan.overflowReport.requestedWidthMm, 185);
+  assert.equal(plan.overflowReport.requestedHeightMm, 200);
+  assert.ok(plan.overflowReport.maxFitWidthMm > 10 && plan.overflowReport.maxFitWidthMm < 185);
+  assert.ok(plan.overflowReport.maxFitHeightMm > 10 && plan.overflowReport.maxFitHeightMm < 200);
+  assert.equal(plan.overflowReport.fitsSingleSheetWithRemoval, true);
+  assert.ok(plan.overflowReport.smallestRemovalIds.length >= 1);
+  // Enlarged sticker keeps exact requested dimensions (never shrunk without permission)
+  const packedGiant = plan.result.placements.find((p) => p.id === 'giant');
+  assert.ok(packedGiant !== undefined);
+  assert.equal(packedGiant.widthMm, 185);
+  assert.equal(packedGiant.heightMm, 200);
 });
 

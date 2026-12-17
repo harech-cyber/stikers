@@ -691,24 +691,20 @@ export function SheetCanvas({
         ctx.fillRect(-wPx / 2, -hPx / 2, wPx, hPx);
       }
 
-      // Scissor-friendly dashed contour cut guides (default dashed slate #94A3B8)
-      if (showCutGuides) {
-        const mask = contourMasksRef.current.get(p.inboxId);
-        const polygons = getContourPolygonsCached(
-          p.inboxId,
-          mask,
-          drawRect.widthMm,
-          drawRect.heightMm,
-          whiteBorderMm,
-        );
-        ctx.save();
-        ctx.strokeStyle = hasAlert
-          ? overlapColor
-          : isSelected
-            ? primaryColor
-            : cutGuideColor;
-        ctx.lineWidth = isSelected ? 1.3 : 1;
-        ctx.setLineDash([4, 3]);
+      const mask = contourMasksRef.current.get(p.inboxId);
+      const isContouredMask = Boolean(mask && mask.isTransparent !== false);
+      const needContourPolys = showCutGuides || (isContouredMask && (hasAlert || isSelected));
+      const polygons = needContourPolys
+        ? getContourPolygonsCached(
+            p.inboxId,
+            mask,
+            drawRect.widthMm,
+            drawRect.heightMm,
+            whiteBorderMm,
+          )
+        : [];
+
+      const tracePolygons = () => {
         for (const poly of polygons) {
           if (poly.length < 3) continue;
           ctx.beginPath();
@@ -721,22 +717,53 @@ export function SheetCanvas({
           ctx.closePath();
           ctx.stroke();
         }
+      };
+
+      // Scissor-friendly dashed contour cut guides (follows exact organic sticker silhouette)
+      if (showCutGuides && polygons.length > 0) {
+        ctx.save();
+        ctx.strokeStyle = hasAlert
+          ? overlapColor
+          : isSelected
+            ? primaryColor
+            : cutGuideColor;
+        ctx.lineWidth = isSelected ? 1.4 : 1;
+        ctx.setLineDash([4, 3]);
+        tracePolygons();
         ctx.restore();
       }
 
-      // Bounding box outline (Overlap #EF4444, Selected primary, Subtle Slate when cut guides off)
+      // Selection & alert outline: follow organic contour for transparent die-cuts (never ugly square boxes!)
       if (hasAlert) {
+        ctx.save();
         ctx.strokeStyle = overlapColor;
         ctx.lineWidth = isSelected ? 2.5 : 2;
-        ctx.strokeRect(-wPx / 2, -hPx / 2, wPx, hPx);
+        if (isContouredMask && polygons.length > 0) {
+          tracePolygons();
+        } else {
+          ctx.strokeRect(-wPx / 2, -hPx / 2, wPx, hPx);
+        }
+        ctx.restore();
       } else if (isSelected) {
+        ctx.save();
         ctx.strokeStyle = primaryColor;
-        ctx.lineWidth = 1.8;
-        ctx.strokeRect(-wPx / 2, -hPx / 2, wPx, hPx);
+        ctx.lineWidth = 2;
+        if (isContouredMask && polygons.length > 0) {
+          tracePolygons();
+        } else {
+          ctx.strokeRect(-wPx / 2, -hPx / 2, wPx, hPx);
+        }
+        ctx.restore();
       } else if (!showCutGuides) {
+        ctx.save();
         ctx.strokeStyle = cutGuideMuted;
         ctx.lineWidth = 1;
-        ctx.strokeRect(-wPx / 2, -hPx / 2, wPx, hPx);
+        if (isContouredMask && polygons.length > 0) {
+          tracePolygons();
+        } else {
+          ctx.strokeRect(-wPx / 2, -hPx / 2, wPx, hPx);
+        }
+        ctx.restore();
       }
 
       // Effective DPI badge per sticker (WCAG AA contrast in both themes)
@@ -960,7 +987,7 @@ export function SheetCanvas({
       return;
     }
 
-    const hitTolMm = 18 / scalePxPerMm;
+    const hitTolMm = (e.pointerType === 'touch' ? 26 : 18) / scalePxPerMm;
 
     const selected = sheet.placements.find((p) => p.id === selectedPlacementId);
     if (selected && !selected.locked) {
